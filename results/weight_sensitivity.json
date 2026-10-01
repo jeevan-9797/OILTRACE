@@ -1,0 +1,146 @@
+{
+  "fixture": "SP-AI-1D16DCD2",
+  "baseline_top_1": "VESSEL ALPHA",
+  "runs": [
+    {
+      "perturbed_factor": "spatial",
+      "direction": "minus_5_percent",
+      "weights": {
+        "spatial": 0.24050632911392403,
+        "trajectory": 0.2531645569620253,
+        "temporal": 0.20253164556962025,
+        "environment": 0.20253164556962025,
+        "behaviour": 0.10126582278481013
+      },
+      "baseline_top_1": "VESSEL ALPHA",
+      "perturbed_top_1": "VESSEL ALPHA",
+      "top_1_unchanged": true
+    },
+    {
+      "perturbed_factor": "spatial",
+      "direction": "plus_5_percent",
+      "weights": {
+        "spatial": 0.2592592592592593,
+        "trajectory": 0.2469135802469136,
+        "temporal": 0.19753086419753088,
+        "environment": 0.19753086419753088,
+        "behaviour": 0.09876543209876544
+      },
+      "baseline_top_1": "VESSEL ALPHA",
+      "perturbed_top_1": "VESSEL ALPHA",
+      "top_1_unchanged": true
+    },
+    {
+      "perturbed_factor": "trajectory",
+      "direction": "minus_5_percent",
+      "weights": {
+        "spatial": 0.2531645569620253,
+        "trajectory": 0.24050632911392403,
+        "temporal": 0.20253164556962025,
+        "environment": 0.20253164556962025,
+        "behaviour": 0.10126582278481013
+      },
+      "baseline_top_1": "VESSEL ALPHA",
+      "perturbed_top_1": "VESSEL ALPHA",
+      "top_1_unchanged": true
+    },
+    {
+      "perturbed_factor": "trajectory",
+      "direction": "plus_5_percent",
+      "weights": {
+        "spatial": 0.2469135802469136,
+        "trajectory": 0.2592592592592593,
+        "temporal": 0.19753086419753088,
+        "environment": 0.19753086419753088,
+        "behaviour": 0.09876543209876544
+      },
+      "baseline_top_1": "VESSEL ALPHA",
+      "perturbed_top_1": "VESSEL ALPHA",
+      "top_1_unchanged": true
+    },
+    {
+      "perturbed_factor": "temporal",
+      "direction": "minus_5_percent",
+      "weights": {
+        "spatial": 0.25252525252525254,
+        "trajectory": 0.25252525252525254,
+        "temporal": 0.19191919191919193,
+        "environment": 0.20202020202020204,
+        "behaviour": 0.10101010101010102
+      },
+      "baseline_top_1": "VESSEL ALPHA",
+      "perturbed_top_1": "VESSEL ALPHA",
+      "top_1_unchanged": true
+    },
+    {
+      "perturbed_factor": "temporal",
+      "direction": "plus_5_percent",
+      "weights": {
+        "spatial": 0.24752475247524752,
+        "trajectory": 0.24752475247524752,
+        "temporal": 0.20792079207920794,
+        "environment": 0.19801980198019803,
+        "behaviour": 0.09900990099009901
+      },
+      "baseline_top_1": "VESSEL ALPHA",
+      "perturbed_top_1": "VESSEL ALPHA",
+      "top_1_unchanged": true
+    },
+    {
+      "perturbed_factor": "environment",
+      "direction": "minus_5_percent",
+      "weights": {
+        "spatial": 0.25252525252525254,
+        "trajectory": 0.25252525252525254,
+        "temporal": 0.20202020202020204,
+        "environment": 0.19191919191919193,
+        "behaviour": 0.10101010101010102
+      },
+      "baseline_top_1": "VESSEL ALPHA",
+      "perturbed_top_1": "VESSEL ALPHA",
+      "top_1_unchanged": true
+    },
+    {
+      "perturbed_factor": "environment",
+      "direction": "plus_5_percent",
+      "weights": {
+        "spatial": 0.24752475247524752,
+        "trajectory": 0.24752475247524752,
+        "temporal": 0.19801980198019803,
+        "environment": 0.20792079207920794,
+        "behaviour": 0.09900990099009901
+      },
+      "baseline_top_1": "VESSEL ALPHA",
+      "perturbed_top_1": "VESSEL ALPHA",
+      "top_1_unchanged": true
+    },
+    {
+      "perturbed_factor": "behaviour",
+      "direction": "minus_5_percent",
+      "weights": {
+        "spatial": 0.25125628140703515,
+        "trajectory": 0.25125628140703515,
+        "temporal": 0.20100502512562815,
+        "environment": 0.20100502512562815,
+        "behaviour": 0.09547738693467336
+      },
+      "baseline_top_1": "VESSEL ALPHA",
+      "perturbed_top_1": "VESSEL ALPHA",
+      "top_1_unchanged": true
+    },
+    {
+      "perturbed_factor": "behaviour",
+      "direction": "plus_5_percent",
+      "weights": {
+        "spatial": 0.24875621890547261,
+        "trajectory": 0.24875621890547261,
+        "temporal": 0.1990049751243781,
+        "environment": 0.1990049751243781,
+        "behaviour": 0.1044776119402985
+      },
+      "baseline_top_1": "VESSEL ALPHA",
+      "perturbed_top_1": "VESSEL ALPHA",
+      "top_1_unchanged": true
+    }
+  ]
+}

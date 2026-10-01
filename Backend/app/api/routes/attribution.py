@@ -6,6 +6,7 @@ from datetime import datetime
 from fastapi import APIRouter, HTTPException, Path
 
 from app.core.database import supabase
+from app.core.attribution_weights import ATTRIBUTION_WEIGHTS
 from app.schemas.attribution import (
     AttributionResponse,
     VesselScore
@@ -273,9 +274,8 @@ def calculate_environment_score(
         )
 
         score = (
-            spatial_component * 0.70
-            +
-            temporal_component * 0.30
+            spatial_component * ATTRIBUTION_WEIGHTS["spatial"]
+            + temporal_component * ATTRIBUTION_WEIGHTS["temporal"]
         )
 
         best_score = max(
@@ -609,16 +609,15 @@ def calculate_attribution_for_spill(
             # Final score (EXACT EXISTING FORMULA & WEIGHTS)
             # -------------------------------------------------
 
-            final_score = (
-                spatial_score * 0.25
-                +
-                temporal_score * 0.20
-                +
-                trajectory_score * 0.25
-                +
-                behaviour_score * 0.10
-                +
-                environment_score * 0.20
+            final_score = sum(
+                score * ATTRIBUTION_WEIGHTS[name]
+                for name, score in {
+                    "spatial": spatial_score,
+                    "trajectory": trajectory_score,
+                    "temporal": temporal_score,
+                    "environment": environment_score,
+                    "behaviour": behaviour_score,
+                }.items()
             )
 
             # -------------------------------------------------
@@ -815,13 +814,7 @@ def calculate_attribution_for_spill(
                     spill_lon
             },
 
-            "weights": {
-                "spatial": 0.25,
-                "temporal": 0.20,
-                "trajectory": 0.25,
-                "behaviour": 0.10,
-                "environment": 0.20,
-            },
+            "weights": ATTRIBUTION_WEIGHTS,
 
             "drift_points_used":
                 len(drift_points),
