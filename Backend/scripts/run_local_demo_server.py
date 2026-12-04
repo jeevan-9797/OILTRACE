@@ -23,8 +23,11 @@ os.environ.setdefault("SUPABASE_KEY", "local-demo-only-not-production")
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_DIR = REPO_ROOT / "Backend"
+SCRIPT_DIR = Path(__file__).resolve().parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
 import uvicorn
 
@@ -36,7 +39,7 @@ import app.api.routes.spill_details as details_route
 import app.api.routes.vessels as vessels_route
 import app.services.spill_detection_service as detect_svc
 from app.main import app
-from tests.test_phase3_database_integrity import InMemorySupabaseStore
+from in_memory_store import InMemorySupabaseStore
 
 
 def make_ui_handler(root_dir: Path, api_port: int):
