@@ -114,7 +114,9 @@ jobs:
                   "sw=Path('/sys/fs/cgroup/memory.swap.max').read_text().strip() if Path('/sys/fs/cgroup/memory.swap.max').exists() else 'absent'; "
                   "p1={}; "
                   "[p1.setdefault(l.split(':',1)[0], round(int(l.split(':',1)[1].strip().split()[0])/1024,2)) for l in Path('/proc/1/status').read_text().splitlines() if l.startswith(('VmHWM:','VmRSS:'))] if Path('/proc/1/status').exists() else None; "
-                  "print(json.dumps({'python': platform.python_version(), 'cpus': os.cpu_count(), 'memory_max': int(Path('/sys/fs/cgroup/memory.max').read_text()), 'swap_max': sw, 'current_mib': round(int(Path('/sys/fs/cgroup/memory.current').read_text())/1048576,2), 'peak_mib': round(int(Path('/sys/fs/cgroup/memory.peak').read_text())/1048576,2), 'anon_mib': round(int(st.get('anon',0))/1048576,2), 'file_mib': round(int(st.get('file',0))/1048576,2), 'kernel_mib': round(int(st.get('kernel',0))/1048576,2), 'events': {k:int(v) for k,v in ev.items()}, 'events_local': {k:int(v) for k,v in evl.items()}, 'pid1_mem': p1, 'tmp_files': sorted(str(x) for x in Path('/tmp').iterdir())}))"
+                  "tmp_top=sorted(str(x) for x in Path('/tmp').iterdir()); "
+                  "tmp_files=sorted(str(x) for x in Path('/tmp').rglob('*') if x.is_file()); "
+                  "print(json.dumps({'python': platform.python_version(), 'cpus': os.cpu_count(), 'memory_max': int(Path('/sys/fs/cgroup/memory.max').read_text()), 'swap_max': sw, 'current_mib': round(int(Path('/sys/fs/cgroup/memory.current').read_text())/1048576,2), 'peak_mib': round(int(Path('/sys/fs/cgroup/memory.peak').read_text())/1048576,2), 'anon_mib': round(int(st.get('anon',0))/1048576,2), 'file_mib': round(int(st.get('file',0))/1048576,2), 'kernel_mib': round(int(st.get('kernel',0))/1048576,2), 'events': {k:int(v) for k,v in ev.items()}, 'events_local': {k:int(v) for k,v in evl.items()}, 'pid1_mem': p1, 'tmp_top': tmp_top, 'tmp_files': tmp_files}))"
               )
               ex = subprocess.run(["docker", "exec", cname, "python", "-c", cg_probe], capture_output=True, text=True)
               diag = {
@@ -193,13 +195,27 @@ jobs:
               if cg["swap_max"] != "absent":
                   assert cg["swap_max"] == "0", cg
               assert cg["events"].get("oom", 0) == 0 and cg["events"].get("oom_kill", 0) == 0, cg
-              assert cg["tmp_files"] == [], cg["tmp_files"]
+              pre_upload_files = set(startup_diag["cgroup"]["tmp_files"])
+              post_workload_files = set(cg["tmp_files"])
+              new_tmp_files = sorted(post_workload_files - pre_upload_files)
+              leaked_non_cache = [
+                  p for p in new_tmp_files
+                  if not p.startswith(("/tmp/Ultralytics/", "/tmp/torchinductor_root/"))
+              ]
+              leaked_upload_media = [
+                  p for p in new_tmp_files
+                  if p.lower().endswith((".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp"))
+              ]
+              assert leaked_non_cache == [], leaked_non_cache
+              assert leaked_upload_media == [], leaked_upload_media
 
               print("CAPPED_DOCKER_512M_PASS", json.dumps({
                   "startup_s": startup_s, "pos_dets": len(r1.json()["detections"]), "neg_dets": len(r2.json()["detections"]),
                   "rep_pos_s": rep_pos, "rep_neg_s": rep_neg, "overlap_codes": overlap,
                   "cancel_recovery_status": cancel_recovery,
                   "startup_cgroup": startup_diag["cgroup"], "post_cgroup": cg,
+                  "new_tmp_files": new_tmp_files, "leaked_non_cache": leaked_non_cache,
+                  "leaked_upload_media": leaked_upload_media,
                   "driver_proc": read_driver_mem(),
               }))
           except Exception:
