@@ -58,3 +58,121 @@ jobs:
           SUPABASE_URL: https://ci-local.supabase.invalid
           SUPABASE_KEY: ci-placeholder-key
         run: python -m pytest tests -v --tb=short
+      - name: Verify 512 MiB capped Linux container service gate
+        run: |
+          docker run --rm --memory=512m --memory-swap=512m \
+            -v "${{ github.workspace }}:/workspace:ro" \
+            -e SUPABASE_URL=https://ci-local.supabase.invalid \
+            -e SUPABASE_KEY=ci-placeholder-key \
+            -e OILTRACE_MODEL=TRAIN2 \
+            -e OILTRACE_MAX_CONCURRENT_INFERENCE=1 \
+            -e OILTRACE_MAX_IMAGE_DIM=640 \
+            -e OILTRACE_MAX_IMAGE_PIXELS=409600 \
+            -e OMP_NUM_THREADS=1 \
+            -e MKL_NUM_THREADS=1 \
+            python:3.14-slim bash -lc '
+          set -eu
+          apt-get update -qq >/dev/null
+          (apt-get install -y -qq libxcb1 libgl1 libglib2.0-0t64 >/dev/null 2>&1 || apt-get install -y -qq libxcb1 libgl1 libglib2.0-0 >/dev/null)
+          pip install --no-cache-dir -q -r /workspace/Backend/requirements.txt
+          python - <<'\''PY'\''
+          import concurrent.futures, json, socket, subprocess, sys, tempfile, time, httpx
+          from pathlib import Path
+
+          limit = int(Path("/sys/fs/cgroup/memory.max").read_text().strip())
+          assert limit == 536870912, f"Expected 536870912, got {limit}"
+          swap_file = Path("/sys/fs/cgroup/memory.swap.max")
+          swap_val = swap_file.read_text().strip() if swap_file.exists() else "absent"
+          if swap_val != "absent":
+              assert swap_val == "0", f"Expected 0 swap, got {swap_val}"
+
+          def read_cgroup():
+              stat = dict(l.split()[:2] for l in Path("/sys/fs/cgroup/memory.stat").read_text().splitlines() if len(l.split()) >= 2)
+              ev = dict(l.split()[:2] for l in Path("/sys/fs/cgroup/memory.events").read_text().splitlines() if len(l.split()) >= 2)
+              return {
+                  "current_mib": round(int(Path("/sys/fs/cgroup/memory.current").read_text()) / 1048576, 2),
+                  "peak_mib": round(int(Path("/sys/fs/cgroup/memory.peak").read_text()) / 1048576, 2),
+                  "anon_mib": round(int(stat.get("anon", 0)) / 1048576, 2),
+                  "events": {k: int(v) for k, v in ev.items()},
+              }
+
+          with socket.socket() as s:
+              s.bind(("127.0.0.1", 0))
+              port = s.getsockname()[1]
+
+          tmp_before = set(Path(tempfile.gettempdir()).iterdir())
+          code = (
+              "import sys; sys.path[:0]=[\"/workspace/Backend\",\"/workspace/Backend/scripts\"]; "
+              "import run_local_demo_server as d; st=d.InMemorySupabaseStore(); "
+              "[setattr(m,\"supabase\",st) for m in (d.db_mod,d.detect_svc,d.details_route,d.attr_route,d.drift_route,d.vessels_route,d.health_route)]; "
+              f"d.uvicorn.run(d.app,host=\"127.0.0.1\",port={port},workers=1,log_level=\"warning\")"
+          )
+          t0 = time.perf_counter()
+          p = subprocess.Popen([sys.executable, "-c", code])
+          try:
+              base = f"http://127.0.0.1:{port}"
+              ready = False
+              for _ in range(240):
+                  if p.poll() is not None:
+                      raise RuntimeError(f"Server exited early with code {p.returncode}")
+                  try:
+                      if httpx.get(base + "/health", timeout=0.5).is_success:
+                          ready = True
+                          break
+                  except httpx.HTTPError:
+                      time.sleep(0.25)
+              assert ready, "Server failed startup healthcheck"
+              startup_s = round(time.perf_counter() - t0, 3)
+              assert httpx.get(base + "/api/health", timeout=5).json()["status"] == "healthy"
+              startup_cg = read_cgroup()
+
+              pos = Path("/workspace/Backend/tests/fixtures/images/oc-0001.jpg").read_bytes()
+              neg = Path("/workspace/Backend/tests/fixtures/images/nc-0001-00-000001.jpg").read_bytes()
+
+              t1 = time.perf_counter()
+              r1 = httpx.post(base + "/api/spills/detect", params={"mode": "demo"}, files={"image": ("oc-0001.jpg", pos, "image/jpeg")}, timeout=45)
+              pos_s = round(time.perf_counter() - t1, 3)
+              assert r1.status_code == 200 and len(r1.json()["detections"]) == 6
+
+              t2 = time.perf_counter()
+              r2 = httpx.post(base + "/api/spills/detect", params={"mode": "historical"}, files={"image": ("nc-0001-00-000001.jpg", neg, "image/jpeg")}, timeout=45)
+              neg_s = round(time.perf_counter() - t2, 3)
+              assert r2.status_code == 200 and len(r2.json()["detections"]) == 0
+
+              rep_pos = []
+              for _ in range(2):
+                  ts = time.perf_counter()
+                  rr = httpx.post(base + "/api/spills/detect", params={"mode": "demo"}, files={"image": ("oc-0001.jpg", pos, "image/jpeg")}, timeout=45)
+                  assert rr.status_code == 200
+                  rep_pos.append(round(time.perf_counter() - ts, 3))
+
+              def upload_pos(_idx):
+                  return httpx.post(base + "/api/spills/detect", params={"mode": "demo"}, files={"image": ("oc-0001.jpg", pos, "image/jpeg")}, timeout=45).status_code
+              with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                  overlap_codes = list(pool.map(upload_pos, range(4)))
+              assert overlap_codes == [200, 200, 200, 200], overlap_codes
+
+              assert httpx.post(base + "/api/spills/detect", files={"image": ("bad.jpg", b"\xff\xd8\xff\xe0corrupt", "image/jpeg")}, timeout=15).status_code == 400
+              assert httpx.post(base + "/api/spills/detect", files={"image": ("spoof.jpg", b"<html>nope</html>", "image/jpeg")}, timeout=15).status_code == 415
+              assert httpx.post(base + "/api/spills/detect", content=b"X" * (11 * 1024 * 1024), headers={"content-type": "multipart/form-data; boundary=---abc"}, timeout=15).status_code == 413
+              try:
+                  httpx.post(base + "/api/spills/detect", params={"mode": "demo"}, files={"image": ("oc-0001.jpg", pos, "image/jpeg")}, timeout=0.001)
+              except httpx.TimeoutException:
+                  pass
+              time.sleep(0.5)
+              assert httpx.post(base + "/api/spills/detect", params={"mode": "demo"}, files={"image": ("oc-0001.jpg", pos, "image/jpeg")}, timeout=45).status_code == 200
+
+              assert p.poll() is None, f"Unexpected worker restart/exit: {p.returncode}"
+              post_cg = read_cgroup()
+              assert post_cg["events"].get("oom_kill", 0) == 0, post_cg
+              leaked_tmp = sorted(str(x) for x in (set(Path(tempfile.gettempdir()).iterdir()) - tmp_before))
+              print("CAPPED_DOCKER_512M_PASS", json.dumps({
+                  "limit_bytes": limit, "swap_max": swap_val, "startup_s": startup_s,
+                  "pos_s": pos_s, "neg_s": neg_s, "rep_pos_s": rep_pos,
+                  "overlap_codes": overlap_codes, "startup_cg": startup_cg,
+                  "post_cg": post_cg, "leaked_tmp": leaked_tmp
+              }))
+          finally:
+              p.terminate(); p.wait(10)
+          PY
+          '

@@ -1,4 +1,5 @@
 import logging
+import threading
 import time
 import traceback
 from fastapi import APIRouter, UploadFile, File, HTTPException, Query, Request
@@ -39,17 +40,19 @@ async def detect_oil_spill(
     ),
 ):
     endpoint_started = time.perf_counter()
-    verify_optional_upload_api_key(request)
+    guard_applied = bool(getattr(request.state, "upload_guard_applied", False))
+    if not guard_applied:
+        verify_optional_upload_api_key(request)
 
-    client_ip = get_client_ip(request)
-    allowed, retry_after = upload_rate_limiter.check(client_ip)
-    if not allowed:
-        logger.warning("[DETECT] rate limit exceeded for client=%s", client_ip)
-        raise HTTPException(
-            status_code=429,
-            detail="Rate limit exceeded for detection uploads. Please retry later.",
-            headers={"Retry-After": str(retry_after)},
-        )
+        client_ip = get_client_ip(request)
+        allowed, retry_after = upload_rate_limiter.check(client_ip)
+        if not allowed:
+            logger.warning("[DETECT] rate limit exceeded for client=%s", client_ip)
+            raise HTTPException(
+                status_code=429,
+                detail="Rate limit exceeded for detection uploads. Please retry later.",
+                headers={"Retry-After": str(retry_after)},
+            )
 
     logger.info(
         "[DETECT] request received: content_type=%s",
@@ -91,18 +94,56 @@ async def detect_oil_spill(
             status_code=400,
             detail=f"Failed to read uploaded image (ref: {err_ref})"
         )
+    finally:
+        try:
+            await image.close()
+        except Exception:
+            pass
+
+    slot_lease = getattr(request.state, "inference_slot_lease", None)
+    handed_off = slot_lease.handoff_to_worker() if slot_lease is not None else False
+    worker_state_lock = threading.Lock()
+    worker_started = False
+    abandoned_before_start = False
 
     def _execute_detection_sync():
-        with acquire_inference_slot():
-            return detect_spill(
-                image_bytes,
-                clean_filename,
-                mode=mode,
-                reference_time=reference_time,
-            )
+        nonlocal worker_started
+        with worker_state_lock:
+            if abandoned_before_start:
+                return None
+            worker_started = True
+
+        try:
+            if handed_off or guard_applied:
+                return detect_spill(
+                    image_bytes,
+                    clean_filename,
+                    mode=mode,
+                    reference_time=reference_time,
+                )
+            with acquire_inference_slot():
+                return detect_spill(
+                    image_bytes,
+                    clean_filename,
+                    mode=mode,
+                    reference_time=reference_time,
+                )
+        finally:
+            if handed_off and slot_lease is not None:
+                slot_lease.release()
 
     try:
-        result = await run_in_threadpool(_execute_detection_sync)
+        try:
+            result = await run_in_threadpool(_execute_detection_sync)
+        except BaseException:
+            release_now = False
+            with worker_state_lock:
+                abandoned_before_start = True
+                release_now = not worker_started
+            if release_now and handed_off and slot_lease is not None:
+                slot_lease.release()
+            raise
+        del image_bytes
         logger.info(
             "[DETECT] response ready: %d detection(s), %d spill(s) created for %s",
             len(result.get("detections", [])),

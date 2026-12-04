@@ -1,7 +1,7 @@
+import csv
 from pathlib import Path
 import threading
 
-import pandas as pd
 from pyproj import Geod
 
 
@@ -43,26 +43,26 @@ def _get_acquisition_index() -> dict[str, dict]:
     with _CATALOG_LOCK:
         if _ACQ_CACHE["sig"] == sig and sig is not None:
             return _ACQ_CACHE["rows"]
-        acq_df = pd.read_csv(ACQUISITION_METADATA_PATH, dtype=str).fillna("")
         index: dict[str, dict] = {}
-        for _, acq_row in acq_df.iterrows():
-            img = str(acq_row.get("image", "")).strip()
-            if not img or img in index:
-                continue
-            raw_acq = str(acq_row.get("acquired_at", "")).strip()
-            verified_raw = str(acq_row.get("acquisition_time_verified", "")).strip().lower()
-            verified = verified_raw in ("true", "1", "yes") and bool(raw_acq)
-            index[img] = {
-                "acquired_at": raw_acq if verified else None,
-                "acquisition_time_source": (
-                    str(acq_row.get("acquisition_time_source", "")).strip() or "unknown"
-                ),
-                "acquisition_time_verified": verified,
-                "metadata_source": (
-                    str(acq_row.get("metadata_source", "")).strip()
-                    or "Backend/data/image_acquisition_metadata.csv"
-                ),
-            }
+        with open(ACQUISITION_METADATA_PATH, "r", encoding="utf-8", newline="") as handle:
+            for acq_row in csv.DictReader(handle):
+                img = str(acq_row.get("image", "") or "").strip()
+                if not img or img in index:
+                    continue
+                raw_acq = str(acq_row.get("acquired_at", "") or "").strip()
+                verified_raw = str(acq_row.get("acquisition_time_verified", "") or "").strip().lower()
+                verified = verified_raw in ("true", "1", "yes") and bool(raw_acq)
+                index[img] = {
+                    "acquired_at": raw_acq if verified else None,
+                    "acquisition_time_source": (
+                        str(acq_row.get("acquisition_time_source", "") or "").strip() or "unknown"
+                    ),
+                    "acquisition_time_verified": verified,
+                    "metadata_source": (
+                        str(acq_row.get("metadata_source", "") or "").strip()
+                        or "Backend/data/image_acquisition_metadata.csv"
+                    ),
+                }
         _ACQ_CACHE["sig"] = sig
         _ACQ_CACHE["rows"] = index
         return index
@@ -78,20 +78,20 @@ def _get_geospatial_index() -> dict[str, dict]:
     with _CATALOG_LOCK:
         if _GEO_CACHE["sig"] == sig and sig is not None:
             return _GEO_CACHE["rows"]
-        df = pd.read_csv(METADATA_PATH)
         index: dict[str, dict] = {}
-        for _, row in df.iterrows():
-            img = str(row["image"]).strip()
-            if not img or img in index:
-                continue
-            index[img] = {
-                "width": int(row["width"]),
-                "height": int(row["height"]),
-                "ul": (float(row["ul_lon"]), float(row["ul_lat"])),
-                "ur": (float(row["ur_lon"]), float(row["ur_lat"])),
-                "br": (float(row["br_lon"]), float(row["br_lat"])),
-                "bl": (float(row["bl_lon"]), float(row["bl_lat"])),
-            }
+        with open(METADATA_PATH, "r", encoding="utf-8", newline="") as handle:
+            for row in csv.DictReader(handle):
+                img = str(row.get("image", "") or "").strip()
+                if not img or img in index:
+                    continue
+                index[img] = {
+                    "width": int(row["width"]),
+                    "height": int(row["height"]),
+                    "ul": (float(row["ul_lon"]), float(row["ul_lat"])),
+                    "ur": (float(row["ur_lon"]), float(row["ur_lat"])),
+                    "br": (float(row["br_lon"]), float(row["br_lat"])),
+                    "bl": (float(row["bl_lon"]), float(row["bl_lat"])),
+                }
         _GEO_CACHE["sig"] = sig
         _GEO_CACHE["rows"] = index
         return index
@@ -263,13 +263,19 @@ def validate_metadata_catalog(
     if not geo_path.exists():
         raise FileNotFoundError(f"Geospatial metadata CSV not found: {geo_path}")
 
-    geo_df = pd.read_csv(geo_path)
-    duplicate_filenames = (
-        geo_df["image"][geo_df["image"].duplicated()].astype(str).tolist()
-    )
+    with open(geo_path, "r", encoding="utf-8", newline="") as handle:
+        geo_rows = list(csv.DictReader(handle))
+
+    seen_names: set[str] = set()
+    duplicate_filenames: list[str] = []
+    for row in geo_rows:
+        img = str(row.get("image", "") or "")
+        if img in seen_names:
+            duplicate_filenames.append(img)
+        seen_names.add(img)
 
     invalid_rows = []
-    for idx, row in geo_df.iterrows():
+    for idx, row in enumerate(geo_rows):
         width = int(row["width"])
         height = int(row["height"])
         if width <= 0 or height <= 0:
@@ -284,9 +290,9 @@ def validate_metadata_catalog(
 
     acq_mismatches = []
     if acq_path.exists():
-        acq_df = pd.read_csv(acq_path, dtype=str).fillna("")
-        geo_names = set(geo_df["image"].astype(str))
-        acq_names = set(acq_df["image"].astype(str))
+        with open(acq_path, "r", encoding="utf-8", newline="") as handle:
+            acq_names = {str(r.get("image", "") or "") for r in csv.DictReader(handle)}
+        geo_names = seen_names
         if geo_names != acq_names:
             acq_mismatches.append({
                 "missing_in_acq": sorted(geo_names - acq_names),
@@ -295,7 +301,7 @@ def validate_metadata_catalog(
 
     return {
         "valid": not duplicate_filenames and not invalid_rows and not acq_mismatches,
-        "total_rows": int(len(geo_df)),
+        "total_rows": int(len(geo_rows)),
         "duplicate_filenames": duplicate_filenames,
         "invalid_rows": invalid_rows,
         "acquisition_mismatches": acq_mismatches,

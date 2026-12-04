@@ -1,7 +1,8 @@
 """Application security, upload validation, rate limiting, concurrency, and CORS helpers."""
 
+import asyncio
 from collections import defaultdict, deque
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 import hmac
 from io import BytesIO
 import logging
@@ -27,6 +28,7 @@ ALLOWED_IMAGE_FORMATS: dict[str, tuple[str, tuple[bytes, ...]]] = {
 }
 
 DEFAULT_MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB (DARTIS scenes ~50-150 KB; fits 512 MB RAM budget)
+DEFAULT_MULTIPART_OVERHEAD_BYTES = 64 * 1024  # Multipart headers/boundary allowance before form parsing
 DEFAULT_MAX_IMAGE_PIXELS = 25_000_000        # ~5000 x 5000 decompression-bomb guard
 DEFAULT_MAX_IMAGE_DIM = 8192                 # Max width or height in pixels
 CHUNK_SIZE_BYTES = 64 * 1024
@@ -66,6 +68,11 @@ def get_max_upload_bytes() -> int:
         return max(1024, val)
     except ValueError:
         return DEFAULT_MAX_UPLOAD_BYTES
+
+
+def get_upload_envelope_limit_bytes() -> int:
+    """Maximum raw HTTP request body size allowed before multipart form parsing."""
+    return get_max_upload_bytes() + DEFAULT_MULTIPART_OVERHEAD_BYTES
 
 
 def get_max_image_pixels() -> int:
@@ -356,6 +363,62 @@ def acquire_inference_slot():
         yield
     finally:
         sem.release()
+
+
+class InferenceSlotLease:
+    """Thread-safe ownership tracker for an acquired inference semaphore slot."""
+
+    def __init__(self, semaphore: threading.BoundedSemaphore) -> None:
+        self._semaphore = semaphore
+        self._lock = threading.Lock()
+        self._handed_off = False
+        self._released = False
+
+    def handoff_to_worker(self) -> bool:
+        """Transfer release responsibility from the ASGI middleware to the inference worker."""
+        with self._lock:
+            if self._released or self._handed_off:
+                return False
+            self._handed_off = True
+            return True
+
+    def release(self) -> None:
+        """Release the underlying semaphore slot at most once."""
+        with self._lock:
+            if self._released:
+                return
+            self._released = True
+        self._semaphore.release()
+
+    def release_unhanded(self) -> None:
+        """Release only if worker ownership was never transferred."""
+        with self._lock:
+            if self._released or self._handed_off:
+                return
+            self._released = True
+        self._semaphore.release()
+
+
+@asynccontextmanager
+async def acquire_inference_slot_async():
+    """Non-blocking async admission guard applied before multipart parsing and Pillow decode."""
+    sem, timeout = _get_inference_semaphore()
+    deadline = time.monotonic() + timeout
+    acquired = sem.acquire(blocking=False)
+    while not acquired:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValidationSecurityError(
+                503,
+                "Detection inference engine is busy. Please retry shortly.",
+            )
+        await asyncio.sleep(min(0.01, remaining))
+        acquired = sem.acquire(blocking=False)
+    lease = InferenceSlotLease(sem)
+    try:
+        yield lease
+    finally:
+        lease.release_unhanded()
 
 
 def validate_spill_code(spill_id: str) -> str:
