@@ -60,6 +60,17 @@ jobs:
         run: python -m pytest tests -v --tb=short
       - name: Verify 512 MiB capped Linux container service gate
         run: |
+          docker build -t oiltrace-capped-ci -f - Backend <<'DOCKERFILE'
+          FROM python:3.14-slim
+          RUN apt-get update -qq \
+            && (apt-get install -y -qq libxcb1 libgl1 libglib2.0-0t64 >/dev/null 2>&1 || apt-get install -y -qq libxcb1 libgl1 libglib2.0-0 >/dev/null) \
+            && rm -rf /var/lib/apt/lists/*
+          COPY requirements.txt /tmp/requirements.txt
+          RUN pip install --no-cache-dir -q -r /tmp/requirements.txt \
+            && pip install --no-cache-dir -q pytest \
+            && pip check \
+            && rm -f /tmp/requirements.txt
+          DOCKERFILE
           docker run --rm --memory=512m --memory-swap=512m \
             -v "${{ github.workspace }}:/workspace:ro" \
             -e SUPABASE_URL=https://ci-local.supabase.invalid \
@@ -70,14 +81,14 @@ jobs:
             -e OILTRACE_MAX_IMAGE_PIXELS=409600 \
             -e OMP_NUM_THREADS=1 \
             -e MKL_NUM_THREADS=1 \
-            python:3.14-slim bash -lc '
+            oiltrace-capped-ci bash -lc '
           set -eu
-          apt-get update -qq >/dev/null
-          (apt-get install -y -qq libxcb1 libgl1 libglib2.0-0t64 >/dev/null 2>&1 || apt-get install -y -qq libxcb1 libgl1 libglib2.0-0 >/dev/null)
-          pip install --no-cache-dir -q -r /workspace/Backend/requirements.txt
           python - <<'\''PY'\''
-          import concurrent.futures, json, socket, subprocess, sys, tempfile, time, httpx
+          import concurrent.futures, json, os, socket, subprocess, sys, tempfile, time, httpx
           from pathlib import Path
+
+          sys.path[:0] = ["/workspace/Backend", "/workspace/Backend/scripts"]
+          import run_local_demo_server  # verify isolated demo runner imports cleanly with pytest present
 
           limit = int(Path("/sys/fs/cgroup/memory.max").read_text().strip())
           assert limit == 536870912, f"Expected 536870912, got {limit}"
@@ -85,6 +96,20 @@ jobs:
           swap_val = swap_file.read_text().strip() if swap_file.exists() else "absent"
           if swap_val != "absent":
               assert swap_val == "0", f"Expected 0 swap, got {swap_val}"
+
+          def read_proc_mem(pid: int) -> dict:
+              out = {}
+              for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+                  if line.startswith(("VmHWM:", "VmRSS:")):
+                      k, v = line.split(":", 1)
+                      out[k] = round(int(v.strip().split()[0]) / 1024, 2)
+              sr = Path(f"/proc/{pid}/smaps_rollup")
+              if sr.exists():
+                  for line in sr.read_text().splitlines():
+                      if line.startswith(("Rss:", "Pss:", "Anonymous:")):
+                          k, v = line.split(":", 1)
+                          out["smaps_" + k.lower()] = round(int(v.strip().split()[0]) / 1024, 2)
+              return out
 
           def read_cgroup():
               stat = dict(l.split()[:2] for l in Path("/sys/fs/cgroup/memory.stat").read_text().splitlines() if len(l.split()) >= 2)
@@ -100,6 +125,7 @@ jobs:
               s.bind(("127.0.0.1", 0))
               port = s.getsockname()[1]
 
+          driver_before = read_proc_mem(os.getpid())
           tmp_before = set(Path(tempfile.gettempdir()).iterdir())
           code = (
               "import sys; sys.path[:0]=[\"/workspace/Backend\",\"/workspace/Backend/scripts\"]; "
@@ -125,6 +151,7 @@ jobs:
               startup_s = round(time.perf_counter() - t0, 3)
               assert httpx.get(base + "/api/health", timeout=5).json()["status"] == "healthy"
               startup_cg = read_cgroup()
+              startup_server_mem = read_proc_mem(p.pid)
 
               pos = Path("/workspace/Backend/tests/fixtures/images/oc-0001.jpg").read_bytes()
               neg = Path("/workspace/Backend/tests/fixtures/images/nc-0001-00-000001.jpg").read_bytes()
@@ -160,17 +187,27 @@ jobs:
               except httpx.TimeoutException:
                   pass
               time.sleep(0.5)
-              assert httpx.post(base + "/api/spills/detect", params={"mode": "demo"}, files={"image": ("oc-0001.jpg", pos, "image/jpeg")}, timeout=45).status_code == 200
+              cancel_recovery = httpx.post(base + "/api/spills/detect", params={"mode": "demo"}, files={"image": ("oc-0001.jpg", pos, "image/jpeg")}, timeout=45).status_code
+              assert cancel_recovery == 200
 
               assert p.poll() is None, f"Unexpected worker restart/exit: {p.returncode}"
               post_cg = read_cgroup()
+              post_server_mem = read_proc_mem(p.pid)
+              driver_after = read_proc_mem(os.getpid())
               assert post_cg["events"].get("oom_kill", 0) == 0, post_cg
+              assert post_cg["events"].get("oom", 0) == 0, post_cg
               leaked_tmp = sorted(str(x) for x in (set(Path(tempfile.gettempdir()).iterdir()) - tmp_before))
+              assert leaked_tmp == [], leaked_tmp
               print("CAPPED_DOCKER_512M_PASS", json.dumps({
                   "limit_bytes": limit, "swap_max": swap_val, "startup_s": startup_s,
-                  "pos_s": pos_s, "neg_s": neg_s, "rep_pos_s": rep_pos,
-                  "overlap_codes": overlap_codes, "startup_cg": startup_cg,
-                  "post_cg": post_cg, "leaked_tmp": leaked_tmp
+                  "pos_s": pos_s, "pos_detections": len(r1.json()["detections"]),
+                  "neg_s": neg_s, "neg_detections": len(r2.json()["detections"]),
+                  "rep_pos_s": rep_pos, "overlap_codes": overlap_codes,
+                  "cancel_recovery_status": cancel_recovery,
+                  "startup_cg": startup_cg, "post_cg": post_cg,
+                  "startup_server_mem": startup_server_mem, "post_server_mem": post_server_mem,
+                  "driver_before": driver_before, "driver_after": driver_after,
+                  "leaked_tmp": leaked_tmp
               }))
           finally:
               p.terminate(); p.wait(10)
