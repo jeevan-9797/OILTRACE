@@ -3,10 +3,29 @@ import time
 from math import radians, sin, cos, sqrt, atan2
 from datetime import datetime
 
-from fastapi import APIRouter, HTTPException, Path
+from fastapi import APIRouter, HTTPException, Path, Query
 
 from app.core.database import supabase
-from app.core.attribution_weights import ATTRIBUTION_WEIGHTS
+from app.core.attribution_weights import (
+    ATTRIBUTION_WEIGHTS,
+    ENVIRONMENT_COMPONENT_WEIGHTS,
+)
+from app.core.timeutil import parse_timestamp, is_valid_coordinate
+from app.core.db_utils import (
+    fetch_all_paginated,
+    fetch_satellite_image_by_id,
+    fetch_spill_by_code,
+    fetch_spill_by_id,
+    fetch_vessel_positions_window,
+)
+from app.core.investigation_context import (
+    InvestigationContext,
+    InvestigationMode,
+    SYNTHETIC_AIS_SOURCES,
+    reconstruct_investigation_context_from_spill,
+)
+from app.core.security import new_error_ref, validate_spill_code
+from app.services.demo_scenario_service import get_demo_scenario_by_id
 from app.schemas.attribution import (
     AttributionResponse,
     VesselScore
@@ -24,20 +43,8 @@ MODEL_VERSION = "v1.0.0"
 
 
 # =========================================================
-# TIME
+# TIME (imported from app.core.timeutil)
 # =========================================================
-
-def parse_timestamp(value):
-
-    if isinstance(value, datetime):
-        return value
-
-    if not value:
-        return None
-
-    return datetime.fromisoformat(
-        str(value).replace("Z", "+00:00")
-    )
 
 
 # =========================================================
@@ -133,12 +140,15 @@ def calculate_trajectory_score(
     drift_points: list
 ) -> float:
 
-    if not drift_points:
+    if not drift_points or not is_valid_coordinate(vessel_lat, vessel_lon):
         return 0
 
     minimum_distance = float("inf")
 
     for point in drift_points:
+
+        if not is_valid_coordinate(point.get("latitude"), point.get("longitude")):
+            continue
 
         distance = haversine_km(
             vessel_lat,
@@ -151,6 +161,9 @@ def calculate_trajectory_score(
             minimum_distance,
             distance
         )
+
+    if minimum_distance == float("inf"):
+        return 0
 
     score = 100 - (
         minimum_distance / 50 * 100
@@ -202,6 +215,12 @@ def calculate_environment_score(
     if not drift_points:
         return 0.0
 
+    if not is_valid_coordinate(
+        vessel_position.get("latitude"),
+        vessel_position.get("longitude"),
+    ):
+        return 0.0
+
     vessel_lat = float(
         vessel_position["latitude"]
     )
@@ -211,12 +230,17 @@ def calculate_environment_score(
     )
 
     vessel_time = parse_timestamp(
-        vessel_position["timestamp"]
+        vessel_position.get("timestamp")
     )
+    if vessel_time is None:
+        return 0.0
 
     best_score = 0.0
 
     for point in drift_points:
+
+        if not is_valid_coordinate(point.get("latitude"), point.get("longitude")):
+            continue
 
         point_lat = float(
             point["latitude"]
@@ -227,8 +251,10 @@ def calculate_environment_score(
         )
 
         point_time = parse_timestamp(
-            point["timestamp"]
+            point.get("timestamp")
         )
+        if point_time is None:
+            continue
 
         distance_km = haversine_km(
             vessel_lat,
@@ -274,8 +300,8 @@ def calculate_environment_score(
         )
 
         score = (
-            spatial_component * ATTRIBUTION_WEIGHTS["spatial"]
-            + temporal_component * ATTRIBUTION_WEIGHTS["temporal"]
+            spatial_component * ENVIRONMENT_COMPONENT_WEIGHTS["spatial"]
+            + temporal_component * ENVIRONMENT_COMPONENT_WEIGHTS["temporal"]
         )
 
         best_score = max(
@@ -296,7 +322,9 @@ def calculate_attribution_for_spill(
     vessel_names: dict | None = None,
     save_to_db: bool = True,
     return_db_rows: bool = False,
-    vessel_details: dict | None = None
+    vessel_details: dict | None = None,
+    investigation_context: InvestigationContext | None = None,
+    reference_time: datetime | None = None,
 ):
     """
     Calculate, rank and save vessel attribution
@@ -314,28 +342,11 @@ def calculate_attribution_for_spill(
         # In-memory data reuse: use provided spill record to eliminate redundant Supabase SELECT
         spill = spill_record
     else:
-        spill_response = (
-            supabase
-            .table("spills")
-            .select(
-                "id, spill_code, "
-                "centroid_latitude, "
-                "centroid_longitude, "
-                "detected_at, "
-                "estimated_origin_at"
-            )
-            .eq("id", spill_uuid)
-            .limit(1)
-            .execute()
-        )
-
-        if not spill_response.data:
-
+        spill = fetch_spill_by_id(supabase, spill_uuid)
+        if not spill:
             raise ValueError(
                 f"Spill '{spill_uuid}' not found"
             )
-
-        spill = spill_response.data[0]
 
     spill_code = spill["spill_code"]
 
@@ -348,23 +359,41 @@ def calculate_attribution_for_spill(
     )
 
     # =====================================================
-    # 2. SPILL TIME
+    # 2. SPILL / INVESTIGATION REFERENCE TIME
     # =====================================================
 
-    spill_time_string = (
-        spill.get("estimated_origin_at")
-        or spill.get("detected_at")
-    )
+    if investigation_context is not None:
+        if investigation_context.reference_time is None:
+            logger.info(
+                "[ATTRIBUTION] Skipping attribution for spill %s (%s): reference_time is unknown",
+                spill_code,
+                investigation_context.investigation_mode.value,
+            )
+            return ([], []) if return_db_rows else []
+        spill_time = parse_timestamp(investigation_context.reference_time)
+    elif reference_time is not None:
+        spill_time = parse_timestamp(reference_time)
+    else:
+        spill_time_string = (
+            spill.get("estimated_origin_at")
+            or spill.get("detected_at")
+        )
 
-    if not spill_time_string:
+        if not spill_time_string:
+
+            raise ValueError(
+                "Spill has no usable timestamp"
+            )
+
+        spill_time = parse_timestamp(
+            spill_time_string
+        )
+
+    if spill_time is None:
 
         raise ValueError(
             "Spill has no usable timestamp"
         )
-
-    spill_time = parse_timestamp(
-        spill_time_string
-    )
 
     # =====================================================
     # 3. DRIFT POINTS
@@ -374,26 +403,17 @@ def calculate_attribution_for_spill(
         # In-memory data reuse: use generated drift points directly to eliminate redundant Supabase SELECT
         pass
     else:
-        drift_response = (
-            supabase
-            .table("spill_drift_points")
-            .select(
-                "latitude, longitude, "
-                "timestamp, path_type"
+        drift_points = fetch_all_paginated(
+            lambda: (
+                supabase
+                .table("spill_drift_points")
+                .select(
+                    "id, latitude, longitude, "
+                    "timestamp, path_type, sequence_no"
+                )
+                .eq("spill_id", spill_uuid)
+                .order("sequence_no")
             )
-            .eq(
-                "spill_id",
-                spill_uuid
-            )
-            .order(
-                "sequence_no"
-            )
-            .execute()
-        )
-
-        drift_points = (
-            drift_response.data
-            or []
         )
 
     # =====================================================
@@ -409,20 +429,10 @@ def calculate_attribution_for_spill(
             time.perf_counter() - ais_started
         )
     else:
-        positions_response = (
-            supabase
-            .table("vessel_positions")
-            .select(
-                "mmsi, timestamp, latitude, "
-                "longitude, speed_knots, "
-                "heading_deg"
-            )
-            .execute()
-        )
-
-        positions = (
-            positions_response.data
-            or []
+        positions = fetch_vessel_positions_window(
+            supabase,
+            reference_time=spill_time,
+            window_hours=TEMPORAL_THRESHOLD_HOURS,
         )
 
         if not positions:
@@ -516,7 +526,41 @@ def calculate_attribution_for_spill(
         best_overall_position = None
         best_overall_score = -1
 
+        disallow_synthetic_ais = (
+            investigation_context is not None
+            and investigation_context.investigation_mode in (
+                InvestigationMode.LIVE,
+                InvestigationMode.HISTORICAL,
+            )
+        )
+
         for position in positions_for_vessel:
+
+            if disallow_synthetic_ais:
+                pos_source = str(position.get("source") or "").strip().lower()
+                if pos_source in SYNTHETIC_AIS_SOURCES:
+                    continue
+
+            if not is_valid_coordinate(
+                position.get("latitude"),
+                position.get("longitude"),
+            ):
+                logger.warning(
+                    "[ATTRIBUTION] Skipping AIS position for MMSI %s with invalid coordinates",
+                    mmsi,
+                )
+                continue
+
+            vessel_time = parse_timestamp(
+                position.get("timestamp")
+            )
+            if vessel_time is None:
+                logger.warning(
+                    "[ATTRIBUTION] Skipping AIS position for MMSI %s with invalid timestamp: %r",
+                    mmsi,
+                    position.get("timestamp"),
+                )
+                continue
 
             latitude = float(
                 position["latitude"]
@@ -547,10 +591,6 @@ def calculate_attribution_for_spill(
             # Temporal
             # -------------------------------------------------
 
-            vessel_time = parse_timestamp(
-                position["timestamp"]
-            )
-
             temporal_score = (
                 calculate_temporal_score(
                     vessel_time,
@@ -574,8 +614,12 @@ def calculate_attribution_for_spill(
                 )
             )
 
+            valid_drift_points = [
+                point for point in (drift_points or [])
+                if is_valid_coordinate(point.get("latitude"), point.get("longitude"))
+            ]
             min_drift_distance = None
-            if drift_points:
+            if valid_drift_points:
                 min_drift_distance = min(
                     haversine_km(
                         latitude,
@@ -583,7 +627,7 @@ def calculate_attribution_for_spill(
                         float(point["latitude"]),
                         float(point["longitude"])
                     )
-                    for point in drift_points
+                    for point in valid_drift_points
                 )
 
             # -------------------------------------------------
@@ -820,8 +864,19 @@ def calculate_attribution_for_spill(
                 len(drift_points),
 
             "eligibility_status":
-                best.get("eligibility_status", "eligible")
+                best.get("eligibility_status", "eligible"),
+
+            "reference_time":
+                spill_time.isoformat(),
         }
+
+        if investigation_context is not None:
+            evidence["investigation_mode"] = investigation_context.investigation_mode.value
+            evidence["reference_time_source"] = investigation_context.reference_time_source
+            evidence["ais_data_source"] = (
+                position.get("source") or investigation_context.ais_data_source
+            )
+            evidence["is_simulated"] = investigation_context.is_simulated
 
         if best.get("temporal_difference_hours") is not None:
             evidence["temporal_difference_hours"] = best["temporal_difference_hours"]
@@ -938,34 +993,48 @@ def get_attribution(
         ...,
         description="The unique spill code",
         example="SP-001"
-    )
+    ),
+    mode: str | None = Query(
+        default=None,
+        description="Optional investigation mode: demo, historical, or live"
+    ),
+    reference_time: str | None = Query(
+        default=None,
+        description="Optional ISO-8601 UTC event reference timestamp"
+    ),
 ):
 
     # =====================================================
     # Find spill UUID
     # =====================================================
 
-    spill_response = (
-        supabase
-        .table("spills")
-        .select("id, spill_code")
-        .eq(
-            "spill_code",
-            spill_id
-        )
-        .limit(1)
-        .execute()
-    )
+    spill_id = validate_spill_code(spill_id)
+    spill_row = fetch_spill_by_code(supabase, spill_id)
 
-    if not spill_response.data:
+    if not spill_row:
 
         raise HTTPException(
             status_code=404,
             detail=f"Spill '{spill_id}' not found"
         )
 
-    spill_uuid = (
-        spill_response.data[0]["id"]
+    spill_uuid = spill_row["id"]
+    sat_row = fetch_satellite_image_by_id(supabase, spill_row.get("source_image_id"))
+
+    try:
+        ctx = reconstruct_investigation_context_from_spill(
+            spill_row,
+            satellite_image_row=sat_row,
+            mode_override=mode,
+            reference_time_override=reference_time,
+        )
+    except ValueError as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+
+    has_persisted_phase2_mode = spill_row.get("investigation_mode") in (
+        InvestigationMode.DEMO.value,
+        InvestigationMode.HISTORICAL.value,
+        InvestigationMode.LIVE.value,
     )
 
     # =====================================================
@@ -974,17 +1043,39 @@ def get_attribution(
 
     try:
 
-        candidates = (
-            calculate_attribution_for_spill(
-                spill_uuid
+        if ctx.investigation_mode == InvestigationMode.DEMO and ctx.scenario_id and (mode is None or mode == InvestigationMode.DEMO.value):
+            scenario = get_demo_scenario_by_id(ctx.scenario_id, reference_time=ctx.reference_time)
+            if scenario is not None:
+                candidates = calculate_attribution_for_spill(
+                    spill_uuid,
+                    spill_record=spill_row,
+                    vessel_positions=scenario["vessel_positions"],
+                    vessel_names=scenario["vessel_names"],
+                    vessel_details=scenario["vessel_details"],
+                    save_to_db=False,
+                    investigation_context=ctx,
+                )
+            else:
+                candidates = []
+        elif mode is not None or reference_time is not None or has_persisted_phase2_mode:
+            candidates = calculate_attribution_for_spill(
+                spill_uuid,
+                spill_record=spill_row if has_persisted_phase2_mode else None,
+                save_to_db=False,
+                investigation_context=ctx,
             )
-        )
+        else:
+            candidates = calculate_attribution_for_spill(
+                spill_uuid,
+                save_to_db=False,
+            )
 
     except Exception as e:
-
+        err_ref = new_error_ref()
+        logger.exception("Attribution calculation failed [%s] for spill=%s: %s", err_ref, spill_id, e)
         raise HTTPException(
             status_code=500,
-            detail=str(e)
+            detail=f"Attribution calculation failed (ref: {err_ref})"
         )
 
     # =====================================================
@@ -1027,7 +1118,36 @@ def get_attribution(
         for candidate in candidates
     ]
 
+    ref_iso = (
+        ctx.reference_time.isoformat()
+        if ctx.reference_time is not None
+        else (spill_row.get("estimated_origin_at") or spill_row.get("detected_at"))
+    )
+    ref_source = ctx.reference_time_source
+    if response_candidates:
+        ais_status = (
+            "synthetic_demo_calculated"
+            if ctx.investigation_mode == InvestigationMode.DEMO
+            else "calculated"
+        )
+    elif ctx.reference_time is None:
+        ais_status = "skipped_unknown_reference_time"
+    elif ctx.investigation_mode == InvestigationMode.LIVE and ctx.ais_data_source == "unavailable":
+        ais_status = "live_ais_unavailable"
+    else:
+        ais_status = "no_eligible_vessels"
+
     return AttributionResponse(
         spill_id=spill_id,
-        candidates=response_candidates
+        candidates=response_candidates,
+        investigation_mode=ctx.investigation_mode.value,
+        reference_time=ref_iso,
+        reference_time_source=ref_source,
+        ais_status=ais_status,
+        data_provenance={
+            "sar": ctx.metadata_source,
+            "ais": ctx.ais_data_source,
+            "environment": ctx.environment_data_source,
+        },
+        warnings=ctx.warnings,
     )

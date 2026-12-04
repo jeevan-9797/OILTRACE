@@ -2,6 +2,8 @@ from fastapi import APIRouter, HTTPException, Path
 
 from app.schemas.vessel import Vessel
 from app.core.database import supabase
+from app.core.db_utils import fetch_all_paginated
+from app.core.security import validate_mmsi, validate_spill_code
 
 
 router = APIRouter(
@@ -18,6 +20,7 @@ def get_vessels(
         example="SP-001"
     )
 ):
+    spill_id = validate_spill_code(spill_id)
     # First verify that the spill exists
     spill_response = (
         supabase
@@ -34,32 +37,31 @@ def get_vessels(
             detail=f"Spill '{spill_id}' not found"
         )
 
-    # Get all vessels
-    vessels_response = (
-        supabase
-        .table("vessels")
-        .select("mmsi, name")
-        .execute()
+    # Get all vessels (paginated)
+    vessels_data = fetch_all_paginated(
+        lambda: supabase.table("vessels").select("mmsi, name").order("mmsi", desc=False)
     )
 
-    if not vessels_response.data:
+    if not vessels_data:
         return []
 
-    # Get vessel positions, newest first
-    positions_response = (
-        supabase
-        .table("vessel_positions")
-        .select(
-            "mmsi, latitude, longitude, speed_knots, heading_deg, timestamp"
+    # Get vessel positions, newest first (paginated across >1,000 rows)
+    positions_data = fetch_all_paginated(
+        lambda: (
+            supabase
+            .table("vessel_positions")
+            .select(
+                "id, mmsi, latitude, longitude, speed_knots, heading_deg, timestamp"
+            )
+            .order("timestamp", desc=True)
+            .order("id", desc=True)
         )
-        .order("timestamp", desc=True)
-        .execute()
     )
 
     # Keep the latest position for each vessel
     latest_positions = {}
 
-    for position in positions_response.data:
+    for position in positions_data:
         mmsi = position["mmsi"]
 
         if mmsi not in latest_positions:
@@ -68,7 +70,7 @@ def get_vessels(
     # Combine vessel information with latest position
     result = []
 
-    for vessel in vessels_response.data:
+    for vessel in vessels_data:
         mmsi = vessel["mmsi"]
         position = latest_positions.get(mmsi)
 
@@ -95,10 +97,8 @@ def get_vessel_details(
         examples=["211234567"]
     )
 ):
-    try:
-        mmsi_val = int(mmsi)
-    except ValueError:
-        mmsi_val = mmsi
+    mmsi = validate_mmsi(mmsi)
+    mmsi_val = int(mmsi)
 
     vessel_resp = (
         supabase
@@ -109,13 +109,15 @@ def get_vessel_details(
         .execute()
     )
 
-    positions_resp = (
-        supabase
-        .table("vessel_positions")
-        .select("latitude, longitude, speed_knots, heading_deg, timestamp")
-        .eq("mmsi", mmsi_val)
-        .order("timestamp", desc=False)
-        .execute()
+    positions_data = fetch_all_paginated(
+        lambda: (
+            supabase
+            .table("vessel_positions")
+            .select("id, latitude, longitude, speed_knots, heading_deg, timestamp, source")
+            .eq("mmsi", mmsi_val)
+            .order("timestamp", desc=False)
+            .order("id", desc=False)
+        )
     )
 
     vessel_info = vessel_resp.data[0] if vessel_resp.data else {}
@@ -127,5 +129,5 @@ def get_vessel_details(
         "flag": vessel_info.get("flag"),
         "length_m": vessel_info.get("length_m"),
         "width_m": vessel_info.get("width_m"),
-        "positions": positions_resp.data or []
+        "positions": positions_data or []
     }

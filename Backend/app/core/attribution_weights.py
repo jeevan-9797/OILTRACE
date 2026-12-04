@@ -10,3 +10,12 @@ ATTRIBUTION_WEIGHTS = {
 
 assert sum(ATTRIBUTION_WEIGHTS.values()) == 1.0
 
+# Internal subcomponent weights for calculate_environment_score (must sum to 1.0).
+# Kept separate from ATTRIBUTION_WEIGHTS so environment_score stays normalized on 0-100.
+ENVIRONMENT_COMPONENT_WEIGHTS = {
+    "spatial": 0.70,
+    "temporal": 0.30,
+}
+
+assert sum(ENVIRONMENT_COMPONENT_WEIGHTS.values()) == 1.0
+

@@ -1,16 +1,16 @@
 """
-OILTRACE Demo AIS Seeding Script (P2: Geographic Alignment)
+OILTRACE Demo AIS Seeding Script (P2/Phase 5: True Geographic Alignment)
 
 SYNTHETIC DEMO AIS DATA NOTICE:
 This script populates synthetic demo AIS positions geographically aligned with the
 Sentinel-1 DARTIS demonstration SAR image: evaluation/test_images/oc-0001.jpg
-Location: Levantine Basin / Karpas Peninsula, Cyprus (35.80°N, 34.45°E)
+Location: Eastern Mediterranean / Levantine Basin (~34.45°N, 35.80°E)
 
 Vessels:
-- 211234567 (VESSEL ALPHA)   : Primary suspect tanker passing ~180m from slick origin with a speed drop
-- 355987654 (VESSEL BRAVO)   : Secondary candidate container ship passing ~14.6 km north at cruise speed
-- 412876543 (VESSEL CHARLIE) : Weaker candidate bulk carrier passing ~28.0 km south
-- 538009876 (VESSEL DELTA)   : Deliberately distant vessel near Limassol (~180 km away, P1-excluded)
+- 211234567 (VESSEL ALPHA)   : Primary suspect tanker passing near slick origin with a speed drop
+- 355987654 (VESSEL BRAVO)   : Secondary candidate container ship passing ~15.0 km northwest at cruise speed
+- 412876543 (VESSEL CHARLIE) : Weaker candidate bulk carrier passing ~28.5 km WSW
+- 538009876 (VESSEL DELTA)   : Deliberately distant vessel near Limassol (~252 km away, P1-excluded)
 
 Existing Mumbai seed positions are preserved.
 """
@@ -39,23 +39,22 @@ def seed_demo_ais(reference_time: datetime | None = None, clean_only: bool = Fal
 
     logger.info("Reference timestamp for demo AIS: %s", reference_time.isoformat())
 
-    # 1. Clean existing Cyprus demo records if any exist
+    # 1. Clean existing Eastern Mediterranean demo records if any exist
     try:
-        # Delete previous demo positions in Cyprus bounding box (lat 34-37, lon 32-36)
-        # Note: gte and lte filters clean previous demo points while keeping Mumbai points (lat ~19, lon ~72)
+        # Delete previous demo positions in Levantine/Cyprus bounding box while keeping Mumbai (~19N, 72E)
         delete_resp = (
             supabase
             .table("vessel_positions")
             .delete()
-            .gte("latitude", 34.0)
-            .lte("latitude", 37.0)
+            .gte("latitude", 33.5)
+            .lte("latitude", 36.5)
             .gte("longitude", 32.0)
-            .lte("longitude", 36.0)
+            .lte("longitude", 36.5)
             .execute()
         )
-        logger.info("Cleaned previous Cyprus demo AIS points (if any)")
+        logger.info("Cleaned previous Eastern Mediterranean demo AIS points (if any)")
     except Exception as err:
-        logger.warning("Failed to clean previous Cyprus demo points: %s", err)
+        logger.warning("Failed to clean previous Eastern Mediterranean demo points: %s", err)
 
     if clean_only:
         logger.info("Clean-only mode requested. Exiting.")
@@ -108,14 +107,14 @@ def seed_demo_ais(reference_time: datetime | None = None, clean_only: bool = Fal
         logger.error("Failed to upsert vessels: %s", v_err)
         raise
 
-    # 3. Build Geographically Aligned AIS Track Points for oc-0001 (Center: 35.80°N, 34.45°E)
+    # 3. Build Geographically Aligned AIS Track Points for oc-0001 (Center: 34.45°N, 35.80°E)
     demo_positions = [
-        # VESSEL ALPHA (Primary suspect, speed drop near origin ~180m away)
+        # VESSEL ALPHA (Primary suspect, speed drop near origin)
         {
             "mmsi": 211234567,
             "timestamp": (reference_time - timedelta(minutes=90)).isoformat(),
-            "latitude": 35.8150,
-            "longitude": 34.4350,
+            "latitude": 34.4720,
+            "longitude": 35.7890,
             "speed_knots": 13.8,
             "heading_deg": 135.0,
             "course_deg": 135.0,
@@ -125,8 +124,8 @@ def seed_demo_ais(reference_time: datetime | None = None, clean_only: bool = Fal
         {
             "mmsi": 211234567,
             "timestamp": (reference_time - timedelta(minutes=60)).isoformat(),
-            "latitude": 35.8060,
-            "longitude": 34.4500,
+            "latitude": 34.4650,
+            "longitude": 35.7940,
             "speed_knots": 8.5,
             "heading_deg": 135.0,
             "course_deg": 135.0,
@@ -136,8 +135,8 @@ def seed_demo_ais(reference_time: datetime | None = None, clean_only: bool = Fal
         {
             "mmsi": 211234567,
             "timestamp": (reference_time - timedelta(minutes=30)).isoformat(),
-            "latitude": 35.8010,
-            "longitude": 34.4580,
+            "latitude": 34.4580,
+            "longitude": 35.7990,
             "speed_knots": 5.2,
             "heading_deg": 135.0,
             "course_deg": 135.0,
@@ -147,8 +146,8 @@ def seed_demo_ais(reference_time: datetime | None = None, clean_only: bool = Fal
         {
             "mmsi": 211234567,
             "timestamp": (reference_time - timedelta(minutes=5)).isoformat(),
-            "latitude": 35.7890,
-            "longitude": 34.4720,
+            "latitude": 34.4480,
+            "longitude": 35.8010,
             "speed_knots": 12.4,
             "heading_deg": 135.0,
             "course_deg": 135.0,
@@ -156,12 +155,12 @@ def seed_demo_ais(reference_time: datetime | None = None, clean_only: bool = Fal
             "source": "sample_ais"
         },
 
-        # VESSEL BRAVO (Secondary candidate, constant cruise ~14.6 km north)
+        # VESSEL BRAVO (Secondary candidate, constant cruise ~15.0 km northwest)
         {
             "mmsi": 355987654,
             "timestamp": (reference_time - timedelta(minutes=180)).isoformat(),
-            "latitude": 35.9500,
-            "longitude": 34.4000,
+            "latitude": 34.5950,
+            "longitude": 35.6400,
             "speed_knots": 16.5,
             "heading_deg": 100.0,
             "course_deg": 100.0,
@@ -171,8 +170,8 @@ def seed_demo_ais(reference_time: datetime | None = None, clean_only: bool = Fal
         {
             "mmsi": 355987654,
             "timestamp": (reference_time - timedelta(minutes=120)).isoformat(),
-            "latitude": 35.9400,
-            "longitude": 34.4400,
+            "latitude": 34.5850,
+            "longitude": 35.6800,
             "speed_knots": 16.5,
             "heading_deg": 100.0,
             "course_deg": 100.0,
@@ -182,8 +181,8 @@ def seed_demo_ais(reference_time: datetime | None = None, clean_only: bool = Fal
         {
             "mmsi": 355987654,
             "timestamp": (reference_time - timedelta(minutes=60)).isoformat(),
-            "latitude": 35.9300,
-            "longitude": 34.4800,
+            "latitude": 34.5750,
+            "longitude": 35.7200,
             "speed_knots": 16.5,
             "heading_deg": 100.0,
             "course_deg": 100.0,
@@ -191,12 +190,12 @@ def seed_demo_ais(reference_time: datetime | None = None, clean_only: bool = Fal
             "source": "sample_ais"
         },
 
-        # VESSEL CHARLIE (Weaker candidate, cruising ~28.0 km south)
+        # VESSEL CHARLIE (Weaker candidate, cruising ~28.5 km WSW)
         {
             "mmsi": 412876543,
             "timestamp": (reference_time - timedelta(minutes=300)).isoformat(),
-            "latitude": 35.5300,
-            "longitude": 34.3000,
+            "latitude": 34.3100,
+            "longitude": 35.4100,
             "speed_knots": 11.5,
             "heading_deg": 75.0,
             "course_deg": 75.0,
@@ -206,8 +205,8 @@ def seed_demo_ais(reference_time: datetime | None = None, clean_only: bool = Fal
         {
             "mmsi": 412876543,
             "timestamp": (reference_time - timedelta(minutes=240)).isoformat(),
-            "latitude": 35.5400,
-            "longitude": 34.3600,
+            "latitude": 34.3200,
+            "longitude": 35.4700,
             "speed_knots": 11.4,
             "heading_deg": 75.0,
             "course_deg": 75.0,
@@ -217,8 +216,8 @@ def seed_demo_ais(reference_time: datetime | None = None, clean_only: bool = Fal
         {
             "mmsi": 412876543,
             "timestamp": (reference_time - timedelta(minutes=180)).isoformat(),
-            "latitude": 35.5500,
-            "longitude": 34.4200,
+            "latitude": 34.3300,
+            "longitude": 35.5300,
             "speed_knots": 11.2,
             "heading_deg": 75.0,
             "course_deg": 75.0,
@@ -226,7 +225,7 @@ def seed_demo_ais(reference_time: datetime | None = None, clean_only: bool = Fal
             "source": "sample_ais"
         },
 
-        # VESSEL DELTA (Deliberately ineligible: ~180 km away near Limassol)
+        # VESSEL DELTA (Deliberately ineligible: ~252 km away near Limassol)
         {
             "mmsi": 538009876,
             "timestamp": (reference_time - timedelta(minutes=120)).isoformat(),

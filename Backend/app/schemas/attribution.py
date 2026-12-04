@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List
 
 
@@ -34,3 +34,15 @@ class AttributionResponse(BaseModel):
     spill_id: str
 
     candidates: List[VesselScore]
+
+    investigation_mode: str | None = None
+
+    reference_time: str | None = None
+
+    reference_time_source: str | None = None
+
+    ais_status: str | None = None
+
+    data_provenance: dict | None = None
+
+    warnings: List[str] = Field(default_factory=list)

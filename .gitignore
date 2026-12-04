@@ -11,6 +11,8 @@ yolo_seg_dataset/
 yolo_segmentation/
 *.pt
 *.jpg
+!public/demo/oc-0001.jpg
+!Backend/tests/fixtures/images/*.jpg
 node_modules/
 dist/
 build/

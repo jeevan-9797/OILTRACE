@@ -1,0 +1,60 @@
+name: OILTRACE 2.0 Linux Release Verification
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [master]
+
+jobs:
+  frontend-build:
+    name: Frontend Build (Node 24 + pnpm 10.34.3)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.34.3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Frozen install
+        run: pnpm install --frozen-lockfile
+      - name: TypeScript typecheck
+        run: pnpm exec tsc --noEmit
+      - name: Vite production build
+        run: pnpm run build
+      - name: Verify demo asset was hydrated and copied
+        run: |
+          test "$(od -An -tx1 -N3 public/demo/oc-0001.jpg | tr -d ' \n')" = ffd8ff
+          cmp public/demo/oc-0001.jpg dist/demo/oc-0001.jpg
+
+  backend-test:
+    name: Backend Regression & Clean Snapshot Check (Ubuntu Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: actions/setup-python@v5
+        with:
+          # Local release-validation version. Match Render once its runtime is confirmed.
+          python-version: "3.14"
+      - name: Verify TRAIN2 checkpoint SHA-256
+        run: |
+          echo "5513012ccdd438816b80a091a17ee05610c9597704d6a0a7db4b0670711997c6  Backend/runs/segment/train-2/weights/best.pt" | sha256sum -c -
+      - name: Install Python runtime & test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r Backend/requirements.txt
+          pip install pytest
+          pip check
+      - name: Run full backend test suite
+        working-directory: Backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/Backend
+          SUPABASE_URL: https://ci-local.supabase.invalid
+          SUPABASE_KEY: ci-placeholder-key
+        run: python -m pytest tests -v --tb=short

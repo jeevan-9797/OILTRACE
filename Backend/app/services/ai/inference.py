@@ -201,7 +201,6 @@ def run_inference(image_path, confidence=0.20):
     # Explicitly release references to PyTorch/Ultralytics result objects
     del results
     del result
-    gc.collect()
 
     return {
         "image_width": int(width),

@@ -17,6 +17,7 @@ DROP TABLE IF EXISTS attribution_scores CASCADE;
 DROP TABLE IF EXISTS spill_drift_points CASCADE;
 DROP TABLE IF EXISTS vessel_positions CASCADE;
 DROP TABLE IF EXISTS vessels CASCADE;
+DROP TABLE IF EXISTS ai_detections CASCADE;
 DROP TABLE IF EXISTS spills CASCADE;
 DROP TABLE IF EXISTS satellite_images CASCADE;
 DROP TABLE IF EXISTS weather_ocean_data CASCADE;
@@ -50,6 +51,26 @@ CREATE TABLE satellite_images (
 );
 
 COMMENT ON TABLE satellite_images IS 'Satellite scene metadata and references for oil spill detection traceability';
+
+-- ==============================================================================
+-- 4b. TABLE: ai_detections (Raw YOLO mask/bbox detections linked to satellite_images)
+-- ==============================================================================
+-- Note: Legacy production table omitted the FK constraint until Phase 3 remediation
+--       (see 06_phase3_data_remediation_review_only.sql).
+CREATE TABLE ai_detections (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    satellite_image_id UUID NOT NULL REFERENCES satellite_images(id) ON DELETE RESTRICT,
+    detection_index INTEGER NOT NULL,
+    confidence NUMERIC NOT NULL CHECK (confidence >= 0.0 AND confidence <= 1.0),
+    bbox JSONB,
+    centroid_pixels JSONB,
+    polygon_pixels JSONB,
+    area_pixels DOUBLE PRECISION CHECK (area_pixels >= 0),
+    model_source TEXT DEFAULT 'YOLO',
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+COMMENT ON TABLE ai_detections IS 'Raw pixel-space AI model detections prior to georeferencing into spills';
 
 -- ==============================================================================
 -- 5. TABLE: spills (MUST - Detected oil spill events & geometries)
@@ -197,8 +218,9 @@ CREATE INDEX idx_spill_drift_points_spill_seq ON spill_drift_points (spill_id, s
 CREATE INDEX idx_spill_drift_points_spill_timestamp ON spill_drift_points (spill_id, timestamp ASC);
 CREATE INDEX idx_spill_drift_points_spill_path_type ON spill_drift_points (spill_id, path_type);
 
--- satellite_images indexes
+-- satellite_images & ai_detections indexes
 CREATE INDEX idx_satellite_images_acquired_at ON satellite_images (acquired_at DESC);
+CREATE INDEX idx_ai_detections_satellite_image_id ON ai_detections (satellite_image_id);
 
 -- weather_ocean_data indexes
 CREATE INDEX idx_weather_ocean_data_timestamp ON weather_ocean_data (timestamp DESC);
@@ -209,6 +231,7 @@ CREATE INDEX idx_weather_ocean_data_lat_lon ON weather_ocean_data (latitude, lon
 -- ==============================================================================
 -- Enable RLS on all tables for security compliance
 ALTER TABLE satellite_images ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ai_detections ENABLE ROW LEVEL SECURITY;
 ALTER TABLE spills ENABLE ROW LEVEL SECURITY;
 ALTER TABLE vessels ENABLE ROW LEVEL SECURITY;
 ALTER TABLE vessel_positions ENABLE ROW LEVEL SECURITY;
@@ -227,6 +250,7 @@ CREATE POLICY "Public Read weather_ocean_data" ON weather_ocean_data FOR SELECT 
 
 -- Allow service_role full read/write access for backend FastAPI pipelines
 CREATE POLICY "Service Role Full Access satellite_images" ON satellite_images FOR ALL TO service_role USING (true) WITH CHECK (true);
+CREATE POLICY "Service Role Full Access ai_detections" ON ai_detections FOR ALL TO service_role USING (true) WITH CHECK (true);
 CREATE POLICY "Service Role Full Access spills" ON spills FOR ALL TO service_role USING (true) WITH CHECK (true);
 CREATE POLICY "Service Role Full Access vessels" ON vessels FOR ALL TO service_role USING (true) WITH CHECK (true);
 CREATE POLICY "Service Role Full Access vessel_positions" ON vessel_positions FOR ALL TO service_role USING (true) WITH CHECK (true);
