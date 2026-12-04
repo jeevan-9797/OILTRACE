@@ -482,6 +482,9 @@ def test_detect_upload_empty_file():
 @patch("app.services.spill_detection_service.generate_drift_for_spill")
 @patch("app.services.spill_detection_service.supabase")
 def test_detect_oil_spill_pipeline_success(mock_supabase, mock_drift, mock_attr):
+    from tests.conftest import missing_batch_rpc
+
+    mock_supabase.rpc.side_effect = missing_batch_rpc()
     """Test full POST /api/spills/detect pipeline with mock database and real inference."""
     import numpy as np
 

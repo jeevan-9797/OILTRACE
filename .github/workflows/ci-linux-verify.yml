@@ -1,0 +1,226 @@
+name: OILTRACE 2.0 Linux Release Verification
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [master]
+
+jobs:
+  frontend-build:
+    name: Frontend Build (Node 24 + pnpm 10.34.3)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.34.3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Frozen install
+        run: pnpm install --frozen-lockfile
+      - name: TypeScript typecheck
+        run: pnpm exec tsc --noEmit
+      - name: Vite production build
+        run: pnpm run build
+      - name: Verify demo asset was hydrated and copied
+        run: |
+          test "$(od -An -tx1 -N3 public/demo/oc-0001.jpg | tr -d ' \n')" = ffd8ff
+          cmp public/demo/oc-0001.jpg dist/demo/oc-0001.jpg
+
+  backend-test:
+    name: Backend Regression & Clean Snapshot Check (Ubuntu Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: actions/setup-python@v5
+        with:
+          # Local release-validation version. Match Render once its runtime is confirmed.
+          python-version: "3.14"
+      - name: Verify TRAIN2 checkpoint SHA-256
+        run: |
+          echo "5513012ccdd438816b80a091a17ee05610c9597704d6a0a7db4b0670711997c6  Backend/runs/segment/train-2/weights/best.pt" | sha256sum -c -
+      - name: Install Python runtime & test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r Backend/requirements.txt
+          pip install pytest
+          pip check
+      - name: Run full backend test suite
+        working-directory: Backend
+        env:
+          PYTHONPATH: ${{ github.workspace }}/Backend
+          SUPABASE_URL: https://ci-local.supabase.invalid
+          SUPABASE_KEY: ci-placeholder-key
+        run: python -m pytest tests -v --tb=short
+      - name: Verify 512 MiB capped Linux container service gate
+        run: |
+          docker build -t oiltrace-capped-ci -f - Backend <<'DOCKERFILE'
+          FROM python:3.14-slim
+          RUN apt-get update -qq \
+            && (apt-get install -y -qq libxcb1 libgl1 libglib2.0-0t64 >/dev/null 2>&1 || apt-get install -y -qq libxcb1 libgl1 libglib2.0-0 >/dev/null) \
+            && rm -rf /var/lib/apt/lists/*
+          COPY requirements.txt /tmp/requirements.txt
+          RUN pip install --no-cache-dir -q -r /tmp/requirements.txt \
+            && rm -f /tmp/requirements.txt
+          DOCKERFILE
+          python - <<'PY'
+          import concurrent.futures, json, os, subprocess, sys, time, httpx
+          from pathlib import Path
+
+          cname = "oiltrace-capped-svc"
+          subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
+          srv_cmd = (
+              "import sys; sys.path[:0]=['/workspace/Backend','/workspace/Backend/scripts']; "
+              "import run_local_demo_server as d; "
+              "assert 'pytest' not in sys.modules and 'fastapi.testclient' not in sys.modules; "
+              "st=d.InMemorySupabaseStore(); "
+              "[setattr(m,'supabase',st) for m in (d.db_mod,d.detect_svc,d.details_route,d.attr_route,d.drift_route,d.vessels_route,d.health_route)]; "
+              "d.uvicorn.run(d.app,host='0.0.0.0',port=8000,workers=1,log_level='warning')"
+          )
+          run_cmd = [
+              "docker", "run", "-d", "--name", cname,
+              "--memory=512m", "--memory-swap=512m",
+              "-p", "127.0.0.1:18080:8000",
+              "-v", f"{os.environ['GITHUB_WORKSPACE']}:/workspace:ro",
+              "-e", "SUPABASE_URL=https://ci-local.supabase.invalid",
+              "-e", "SUPABASE_KEY=ci-placeholder-key",
+              "-e", "OILTRACE_MODEL=TRAIN2",
+              "-e", "OILTRACE_MAX_CONCURRENT_INFERENCE=1",
+              "-e", "OILTRACE_MAX_IMAGE_DIM=640",
+              "-e", "OILTRACE_MAX_IMAGE_PIXELS=409600",
+              "-e", "OILTRACE_RATE_LIMIT_REQUESTS=60",
+              "-e", "OMP_NUM_THREADS=1",
+              "-e", "MKL_NUM_THREADS=1",
+              "-e", "OPENBLAS_NUM_THREADS=1",
+              "oiltrace-capped-ci",
+              "python", "-c", srv_cmd,
+          ]
+          subprocess.run(run_cmd, check=True)
+
+          def collect_diagnostics(stage_label: str):
+              insp = subprocess.run(["docker", "inspect", "--format", "{{json .State}}", cname], capture_output=True, text=True)
+              logs = subprocess.run(["docker", "logs", cname], capture_output=True, text=True)
+              cg_probe = (
+                  "import json, os, platform; from pathlib import Path; "
+                  "st=dict(l.split()[:2] for l in Path('/sys/fs/cgroup/memory.stat').read_text().splitlines() if len(l.split())>=2); "
+                  "ev=dict(l.split()[:2] for l in Path('/sys/fs/cgroup/memory.events').read_text().splitlines() if len(l.split())>=2); "
+                  "evl=dict(l.split()[:2] for l in Path('/sys/fs/cgroup/memory.events.local').read_text().splitlines() if len(l.split())>=2) if Path('/sys/fs/cgroup/memory.events.local').exists() else {}; "
+                  "sw=Path('/sys/fs/cgroup/memory.swap.max').read_text().strip() if Path('/sys/fs/cgroup/memory.swap.max').exists() else 'absent'; "
+                  "p1={}; "
+                  "[p1.setdefault(l.split(':',1)[0], round(int(l.split(':',1)[1].strip().split()[0])/1024,2)) for l in Path('/proc/1/status').read_text().splitlines() if l.startswith(('VmHWM:','VmRSS:'))] if Path('/proc/1/status').exists() else None; "
+                  "tmp_top=sorted(str(x) for x in Path('/tmp').iterdir()); "
+                  "tmp_files=sorted(str(x) for x in Path('/tmp').rglob('*') if x.is_file()); "
+                  "print(json.dumps({'python': platform.python_version(), 'cpus': os.cpu_count(), 'memory_max': int(Path('/sys/fs/cgroup/memory.max').read_text()), 'swap_max': sw, 'current_mib': round(int(Path('/sys/fs/cgroup/memory.current').read_text())/1048576,2), 'peak_mib': round(int(Path('/sys/fs/cgroup/memory.peak').read_text())/1048576,2), 'anon_mib': round(int(st.get('anon',0))/1048576,2), 'file_mib': round(int(st.get('file',0))/1048576,2), 'kernel_mib': round(int(st.get('kernel',0))/1048576,2), 'events': {k:int(v) for k,v in ev.items()}, 'events_local': {k:int(v) for k,v in evl.items()}, 'pid1_mem': p1, 'tmp_top': tmp_top, 'tmp_files': tmp_files}))"
+              )
+              ex = subprocess.run(["docker", "exec", cname, "python", "-c", cg_probe], capture_output=True, text=True)
+              diag = {
+                  "stage": stage_label,
+                  "state": json.loads(insp.stdout) if insp.returncode == 0 and insp.stdout.strip() else insp.stderr,
+                  "cgroup": json.loads(ex.stdout) if ex.returncode == 0 and ex.stdout.strip() else ex.stderr,
+                  "logs_tail": (logs.stdout + "\n" + logs.stderr).strip()[-3000:],
+              }
+              print("CONTAINER_DIAGNOSTICS", json.dumps(diag), flush=True)
+              return diag
+
+          def read_driver_mem():
+              out = {}
+              for l in Path("/proc/self/status").read_text().splitlines():
+                  if l.startswith(("VmHWM:", "VmRSS:")):
+                      k, v = l.split(":", 1)
+                      out[k] = round(int(v.strip().split()[0]) / 1024, 2)
+              return out
+
+          try:
+              base = "http://127.0.0.1:18080"
+              t0 = time.perf_counter()
+              ready = False
+              for _ in range(240):
+                  st = json.loads(subprocess.check_output(["docker", "inspect", "--format", "{{json .State}}", cname], text=True))
+                  if not st.get("Running", False):
+                      collect_diagnostics("startup_early_exit")
+                      raise RuntimeError(f"Container exited during startup: {st}")
+                  try:
+                      if httpx.get(base + "/health", timeout=0.5).is_success:
+                          ready = True
+                          break
+                  except httpx.HTTPError:
+                      time.sleep(0.25)
+              if not ready:
+                  collect_diagnostics("startup_timeout")
+                  raise RuntimeError("Server failed startup healthcheck within 60s")
+
+              startup_s = round(time.perf_counter() - t0, 3)
+              api_health = httpx.get(base + "/api/health", timeout=5).json()
+              assert api_health["status"] == "healthy", api_health
+              startup_diag = collect_diagnostics("post_startup")
+
+              pos = Path(os.environ["GITHUB_WORKSPACE"], "Backend/tests/fixtures/images/oc-0001.jpg").read_bytes()
+              neg = Path(os.environ["GITHUB_WORKSPACE"], "Backend/tests/fixtures/images/nc-0001-00-000001.jpg").read_bytes()
+
+              r1 = httpx.post(base + "/api/spills/detect", params={"mode": "demo"}, files={"image": ("oc-0001.jpg", pos, "image/jpeg")}, timeout=45)
+              assert r1.status_code == 200 and len(r1.json()["detections"]) == 6, (r1.status_code, r1.text[:200])
+
+              r2 = httpx.post(base + "/api/spills/detect", params={"mode": "historical"}, files={"image": ("nc-0001-00-000001.jpg", neg, "image/jpeg")}, timeout=45)
+              assert r2.status_code == 200 and len(r2.json()["detections"]) == 0
+
+              rep_pos = [round(httpx.post(base + "/api/spills/detect", params={"mode": "demo"}, files={"image": ("oc-0001.jpg", pos, "image/jpeg")}, timeout=45).elapsed.total_seconds(), 3) for _ in range(3)]
+              rep_neg = [round(httpx.post(base + "/api/spills/detect", params={"mode": "historical"}, files={"image": ("nc-0001-00-000001.jpg", neg, "image/jpeg")}, timeout=45).elapsed.total_seconds(), 3) for _ in range(3)]
+
+              with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                  overlap = list(pool.map(lambda _: httpx.post(base + "/api/spills/detect", params={"mode": "demo"}, files={"image": ("oc-0001.jpg", pos, "image/jpeg")}, timeout=45).status_code, range(4)))
+              assert overlap == [200, 200, 200, 200], overlap
+
+              assert httpx.post(base + "/api/spills/detect", files={"image": ("bad.jpg", b"\xff\xd8\xff\xe0corrupt", "image/jpeg")}, timeout=15).status_code == 400
+              assert httpx.post(base + "/api/spills/detect", files={"image": ("spoof.jpg", b"<html>nope</html>", "image/jpeg")}, timeout=15).status_code == 415
+              assert httpx.post(base + "/api/spills/detect", content=b"X" * (11 * 1024 * 1024), headers={"content-type": "multipart/form-data; boundary=---abc"}, timeout=15).status_code == 413
+
+              try:
+                  httpx.post(base + "/api/spills/detect", params={"mode": "demo"}, files={"image": ("oc-0001.jpg", pos, "image/jpeg")}, timeout=0.001)
+              except httpx.TimeoutException:
+                  pass
+              time.sleep(0.5)
+              cancel_recovery = httpx.post(base + "/api/spills/detect", params={"mode": "demo"}, files={"image": ("oc-0001.jpg", pos, "image/jpeg")}, timeout=45).status_code
+              assert cancel_recovery == 200, cancel_recovery
+
+              final_diag = collect_diagnostics("post_workload")
+              cg = final_diag["cgroup"]
+              assert final_diag["state"].get("Running") is True and final_diag["state"].get("OOMKilled") is False
+              assert cg["memory_max"] == 536870912, cg
+              if cg["swap_max"] != "absent":
+                  assert cg["swap_max"] == "0", cg
+              assert cg["events"].get("oom", 0) == 0 and cg["events"].get("oom_kill", 0) == 0, cg
+              pre_upload_files = set(startup_diag["cgroup"]["tmp_files"])
+              post_workload_files = set(cg["tmp_files"])
+              new_tmp_files = sorted(post_workload_files - pre_upload_files)
+              leaked_non_cache = [
+                  p for p in new_tmp_files
+                  if not p.startswith(("/tmp/Ultralytics/", "/tmp/torchinductor_root/"))
+              ]
+              leaked_upload_media = [
+                  p for p in new_tmp_files
+                  if p.lower().endswith((".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp"))
+              ]
+              assert leaked_non_cache == [], leaked_non_cache
+              assert leaked_upload_media == [], leaked_upload_media
+
+              print("CAPPED_DOCKER_512M_PASS", json.dumps({
+                  "startup_s": startup_s, "pos_dets": len(r1.json()["detections"]), "neg_dets": len(r2.json()["detections"]),
+                  "rep_pos_s": rep_pos, "rep_neg_s": rep_neg, "overlap_codes": overlap,
+                  "cancel_recovery_status": cancel_recovery,
+                  "startup_cgroup": startup_diag["cgroup"], "post_cgroup": cg,
+                  "new_tmp_files": new_tmp_files, "leaked_non_cache": leaked_non_cache,
+                  "leaked_upload_media": leaked_upload_media,
+                  "driver_proc": read_driver_mem(),
+              }))
+          except Exception:
+              collect_diagnostics("failure_snapshot")
+              raise
+          finally:
+              subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
+          PY

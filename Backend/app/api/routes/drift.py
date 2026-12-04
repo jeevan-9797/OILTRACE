@@ -1,10 +1,27 @@
+import os
 from datetime import datetime, timedelta, timezone
-from math import radians, sin, cos, sqrt, atan2, asin
+from math import radians, sin, cos, sqrt, atan2, asin, isfinite
 
-from fastapi import APIRouter, HTTPException, Path
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException, Path, Query
+from pydantic import BaseModel, Field
 
 from app.core.database import supabase
+from app.core.timeutil import parse_timestamp, is_valid_coordinate
+from app.core.db_utils import (
+    fetch_all_paginated,
+    fetch_satellite_image_by_id,
+    fetch_spill_by_code,
+    fetch_spill_by_id,
+    fetch_weather_window,
+)
+from app.core.investigation_context import (
+    InvestigationContext,
+    InvestigationMode,
+    SYNTHETIC_ENV_SOURCES,
+    reconstruct_investigation_context_from_spill,
+)
+from app.core.security import validate_spill_code
+from app.services.demo_scenario_service import get_demo_scenario_by_id
 
 
 router = APIRouter(
@@ -37,6 +54,12 @@ MODEL_SOURCE_DEGRADED = "environmental-drift-v1-degraded"
 # Maximum distance (km) to accept weather/ocean observation for drift modeling
 ENVIRONMENT_COVERAGE_THRESHOLD_KM = 100.0
 
+# Maximum age (hours) to accept weather/ocean observation relative to spill/drift time.
+# Defaults to 24.0 hours to align with synoptic marine forecast/buoy validity and the 24h attribution gate.
+ENVIRONMENT_FRESHNESS_THRESHOLD_HOURS = float(
+    os.getenv("OILTRACE_ENV_FRESHNESS_HOURS", "24.0")
+)
+
 
 # =========================================================
 # API SCHEMAS
@@ -59,6 +82,11 @@ class DriftResponse(BaseModel):
     status: str = "normal"
     environmental_coverage: bool = True
     coverage_details: dict | None = None
+    investigation_mode: str | None = None
+    reference_time: str | None = None
+    reference_time_source: str | None = None
+    data_provenance: dict | None = None
+    warnings: list[str] = Field(default_factory=list)
 
 
 # =========================================================
@@ -174,15 +202,101 @@ def haversine_km(
 # FIND NEAREST ENVIRONMENTAL DATA
 # =========================================================
 
+def _parse_optional_finite_float(value):
+    if value is None:
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isfinite(parsed) else None
+
+
+def _is_valid_environment_record(record: dict) -> bool:
+    if not isinstance(record, dict):
+        return False
+    if not is_valid_coordinate(record.get("latitude"), record.get("longitude")):
+        return False
+    if parse_timestamp(record.get("timestamp")) is None:
+        return False
+
+    for speed_field in ("wind_speed", "current_speed"):
+        if record.get(speed_field) is not None:
+            parsed = _parse_optional_finite_float(record.get(speed_field))
+            if parsed is None or parsed < 0.0:
+                return False
+
+    for dir_field in ("wind_direction", "current_direction"):
+        if record.get(dir_field) is not None:
+            if _parse_optional_finite_float(record.get(dir_field)) is None:
+                return False
+
+    return True
+
+
+def _has_usable_velocity_data(record: dict | None) -> bool:
+    if not record or not _is_valid_environment_record(record):
+        return False
+    wind_speed = _parse_optional_finite_float(record.get("wind_speed"))
+    current_speed = _parse_optional_finite_float(record.get("current_speed"))
+    return wind_speed is not None or current_speed is not None
+
+
+def _build_coverage_details(
+    status: str,
+    min_distance_km: float | None,
+    max_distance_km: float,
+    max_age_hours: float | None,
+    age_hours: float | None = None,
+) -> dict:
+    if status == "normal":
+        reason = "Environmental data available within coverage and freshness thresholds"
+    elif status == "degraded_outside_environment_coverage":
+        reason = (
+            f"Nearest weather/ocean station is {round(min_distance_km, 1)} km away, "
+            f"exceeding the {max_distance_km} km threshold"
+        )
+    elif status == "degraded_stale_environment":
+        reason = (
+            f"Nearest weather/ocean observation within {max_distance_km} km exceeds "
+            f"the {max_age_hours} h freshness threshold"
+        )
+    elif status == "degraded_invalid_environment":
+        reason = "Available weather/ocean records are invalid or missing velocity measurements"
+    elif status == "degraded_unknown_reference_time":
+        reason = "Spill or satellite acquisition reference time is unknown; drift advection skipped"
+    elif status == "degraded_future_environment":
+        reason = "Available environmental observations are dated after the operational reference time"
+    else:
+        reason = "No weather/ocean observations available in database"
+
+    return {
+        "status": status,
+        "threshold_km": max_distance_km,
+        "max_age_hours": max_age_hours,
+        "nearest_station_distance_km": (
+            round(min_distance_km, 1) if min_distance_km is not None else None
+        ),
+        "nearest_observation_age_hours": (
+            round(age_hours, 2) if age_hours is not None else None
+        ),
+        "reason": reason,
+    }
+
+
 def _select_nearest_environment(
     records: list,
     latitude: float,
     longitude: float,
     timestamp: datetime,
-    max_distance_km: float = ENVIRONMENT_COVERAGE_THRESHOLD_KM
+    max_distance_km: float = ENVIRONMENT_COVERAGE_THRESHOLD_KM,
+    max_age_hours: float | None = ENVIRONMENT_FRESHNESS_THRESHOLD_HOURS,
+    disallow_synthetic: bool = False,
+    allow_future_observations: bool = True,
 ):
     """
-    Select the closest observation from an already-loaded snapshot within max_distance_km.
+    Select the closest valid observation from an already-loaded snapshot within
+    max_distance_km and max_age_hours.
 
     Returns:
         (best_record, status, min_distance_km)
@@ -191,39 +305,72 @@ def _select_nearest_environment(
     if not records:
         return None, "degraded_no_environment", None
 
+    ref_time = parse_timestamp(timestamp)
+    if ref_time is None:
+        return None, "degraded_unknown_reference_time", None
+
     best_record = None
     best_score = float("inf")
     min_distance_km = float("inf")
+    valid_count = 0
+    non_synthetic_count = 0
+    saw_future_in_range = False
 
     for record in records:
+        if not _is_valid_environment_record(record):
+            continue
+
+        valid_count += 1
+        if disallow_synthetic:
+            rec_source = str(record.get("source") or "").strip().lower()
+            if rec_source in SYNTHETIC_ENV_SOURCES:
+                continue
+        non_synthetic_count += 1
+
         record_lat = float(record["latitude"])
         record_lon = float(record["longitude"])
         dist_km = haversine_km(latitude, longitude, record_lat, record_lon)
         if dist_km < min_distance_km:
             min_distance_km = dist_km
 
-        record_time = datetime.fromisoformat(
-            str(record["timestamp"]).replace("Z", "+00:00")
-        )
+        if dist_km > max_distance_km:
+            continue
 
-        if record_time.tzinfo is None:
-            record_time = record_time.replace(tzinfo=timezone.utc)
+        record_time = parse_timestamp(record["timestamp"])
+        if not allow_future_observations and record_time > ref_time:
+            saw_future_in_range = True
+            continue
+
+        temporal_difference = abs(
+            (record_time - ref_time).total_seconds()
+        ) / 3600.0
+
+        if max_age_hours is not None and temporal_difference > max_age_hours:
+            continue
 
         spatial_score = (
             (record_lat - latitude) ** 2
             + (record_lon - longitude) ** 2
         )
-        temporal_difference = abs(
-            (record_time - timestamp).total_seconds()
-        ) / 3600.0
         score = spatial_score + temporal_difference / 100.0
 
         if score < best_score:
             best_score = score
             best_record = record
 
+    if valid_count == 0:
+        return None, "degraded_invalid_environment", None
+
+    if non_synthetic_count == 0:
+        return None, "degraded_no_environment", None
+
     if min_distance_km > max_distance_km:
         return None, "degraded_outside_environment_coverage", min_distance_km
+
+    if best_record is None:
+        if saw_future_in_range:
+            return None, "degraded_future_environment", min_distance_km
+        return None, "degraded_stale_environment", min_distance_km
 
     return best_record, "normal", min_distance_km
 
@@ -234,7 +381,10 @@ def get_nearest_environment(
     timestamp: datetime,
     records: list | None = None,
     max_distance_km: float = ENVIRONMENT_COVERAGE_THRESHOLD_KM,
-    return_status: bool = False
+    max_age_hours: float | None = ENVIRONMENT_FRESHNESS_THRESHOLD_HOURS,
+    return_status: bool = False,
+    disallow_synthetic: bool = False,
+    allow_future_observations: bool = True,
 ):
     """
     Find the closest weather/ocean observation based on location and time.
@@ -243,25 +393,22 @@ def get_nearest_environment(
     """
 
     if records is None:
-        response = (
-            supabase
-            .table("weather_ocean_data")
-            .select(
-                "id, timestamp, latitude, longitude, "
-                "wind_speed, wind_direction, "
-                "current_speed, current_direction, "
-                "source, metadata"
-            )
-            .execute()
+        window_h = max_age_hours if max_age_hours is not None else ENVIRONMENT_FRESHNESS_THRESHOLD_HOURS
+        records = fetch_weather_window(
+            supabase,
+            reference_time=timestamp if max_age_hours is not None else None,
+            window_hours=window_h,
         )
-        records = response.data or []
 
     best_record, status, min_distance_km = _select_nearest_environment(
         records,
         latitude,
         longitude,
         timestamp,
-        max_distance_km=max_distance_km
+        max_distance_km=max_distance_km,
+        max_age_hours=max_age_hours,
+        disallow_synthetic=disallow_synthetic,
+        allow_future_observations=allow_future_observations,
     )
 
     if return_status:
@@ -279,7 +426,10 @@ def calculate_drift_step(
     longitude: float,
     timestamp: datetime,
     hours: float,
-    environment_records: list | None = None
+    environment_records: list | None = None,
+    max_age_hours: float | None = ENVIRONMENT_FRESHNESS_THRESHOLD_HOURS,
+    disallow_synthetic: bool = False,
+    allow_future_observations: bool = True,
 ):
     """
     Calculate one environmental drift step.
@@ -296,13 +446,16 @@ def calculate_drift_step(
         longitude,
         timestamp,
         records=environment_records,
+        max_age_hours=max_age_hours,
+        disallow_synthetic=disallow_synthetic,
+        allow_future_observations=allow_future_observations,
     )
 
     # -----------------------------------------------------
-    # No environmental data
+    # No reliable environmental data (do not treat unknown as calm water)
     # -----------------------------------------------------
 
-    if not environment:
+    if not environment or not _has_usable_velocity_data(environment):
 
         return (
             latitude,
@@ -487,7 +640,8 @@ def generate_drift_for_spill(
     is_new_spill: bool = False,
     environment_records: list | None = None,
     save_to_db: bool = True,
-    return_details: bool = False
+    return_details: bool = False,
+    investigation_context: InvestigationContext | None = None,
 ):
     """
     Generate environmental predictions for a spill.
@@ -508,28 +662,11 @@ def generate_drift_for_spill(
         # In-memory data reuse: use provided spill record to eliminate redundant Supabase SELECT
         spill = spill_record
     else:
-        spill_response = (
-            supabase
-            .table("spills")
-            .select(
-                "id, spill_code, "
-                "centroid_latitude, "
-                "centroid_longitude, "
-                "detected_at, "
-                "estimated_origin_at"
-            )
-            .eq("id", spill_id)
-            .limit(1)
-            .execute()
-        )
-
-        if not spill_response.data:
-
+        spill = fetch_spill_by_id(supabase, spill_id)
+        if not spill:
             raise ValueError(
                 f"Spill '{spill_id}' not found"
             )
-
-        spill = spill_response.data[0]
 
     spill_uuid = spill["id"]
 
@@ -541,21 +678,19 @@ def generate_drift_for_spill(
         # In-memory data reuse: newly created spill has no existing drift points, skip Supabase SELECT
         historical_points = []
     else:
-        existing_response = (
-            supabase
-            .table("spill_drift_points")
-            .select(
-                "id, spill_id, sequence_no, "
-                "latitude, longitude, timestamp, "
-                "path_type, model_source, confidence"
+        existing_points = fetch_all_paginated(
+            lambda: (
+                supabase
+                .table("spill_drift_points")
+                .select(
+                    "id, spill_id, sequence_no, "
+                    "latitude, longitude, timestamp, "
+                    "path_type, model_source, confidence"
+                )
+                .eq("spill_id", spill_uuid)
+                .order("timestamp")
+                .order("id")
             )
-            .eq("spill_id", spill_uuid)
-            .order("timestamp")
-            .execute()
-        )
-
-        existing_points = (
-            existing_response.data or []
         )
 
         # =====================================================
@@ -579,6 +714,26 @@ def generate_drift_for_spill(
     # Create origin from spill centroid.
     # =====================================================
 
+    disallow_synthetic = False
+    allow_future_observations = True
+    if investigation_context is not None:
+        disallow_synthetic = investigation_context.investigation_mode in (
+            InvestigationMode.LIVE,
+            InvestigationMode.HISTORICAL,
+        )
+        allow_future_observations = (
+            investigation_context.investigation_mode != InvestigationMode.LIVE
+        )
+        if investigation_context.reference_time is None:
+            details = _build_coverage_details(
+                status="degraded_unknown_reference_time",
+                min_distance_km=None,
+                max_distance_km=ENVIRONMENT_COVERAGE_THRESHOLD_KM,
+                max_age_hours=ENVIRONMENT_FRESHNESS_THRESHOLD_HOURS,
+                age_hours=None,
+            )
+            return ([], "degraded_unknown_reference_time", details) if return_details else []
+
     if not historical_points:
 
         latitude = float(
@@ -589,27 +744,23 @@ def generate_drift_for_spill(
             spill["centroid_longitude"]
         )
 
-        timestamp_value = (
-            spill.get("estimated_origin_at")
-            or spill.get("detected_at")
-        )
-
-        if not timestamp_value:
-
-            raise ValueError(
-                "Spill has no usable timestamp"
+        if investigation_context is not None and investigation_context.reference_time is not None:
+            start_time = parse_timestamp(investigation_context.reference_time)
+        else:
+            timestamp_value = (
+                spill.get("estimated_origin_at")
+                or spill.get("detected_at")
             )
 
-        start_time = datetime.fromisoformat(
-            str(timestamp_value)
-            .replace("Z", "+00:00")
-        )
+            if not timestamp_value:
 
-        if start_time.tzinfo is None:
+                raise ValueError(
+                    "Spill has no usable timestamp"
+                )
 
-            start_time = start_time.replace(
-                tzinfo=timezone.utc
-            )
+            start_time = parse_timestamp(timestamp_value)
+            if start_time is None:
+                raise ValueError("Spill has no usable timestamp")
 
         historical_points = [
             {
@@ -627,28 +778,12 @@ def generate_drift_for_spill(
     # 5. FIND LAST OBSERVED POINT
     # =====================================================
 
-    def parse_timestamp(point):
-
-        value = point["timestamp"]
-
-        parsed = datetime.fromisoformat(
-            str(value).replace(
-                "Z",
-                "+00:00"
-            )
-        )
-
-        if parsed.tzinfo is None:
-
-            parsed = parsed.replace(
-                tzinfo=timezone.utc
-            )
-
-        return parsed
+    def _point_timestamp(point):
+        return parse_timestamp(point["timestamp"])
 
     latest_historical = max(
         historical_points,
-        key=parse_timestamp
+        key=_point_timestamp
     )
 
     current_latitude = float(
@@ -659,7 +794,7 @@ def generate_drift_for_spill(
         latest_historical["longitude"]
     )
 
-    current_time = parse_timestamp(
+    current_time = _point_timestamp(
         latest_historical
     )
 
@@ -705,48 +840,42 @@ def generate_drift_for_spill(
     generated_points = []
 
     if environment_records is None:
-        environment_response = (
-            supabase
-            .table("weather_ocean_data")
-            .select(
-                "id, timestamp, latitude, longitude, "
-                "wind_speed, wind_direction, "
-                "current_speed, current_direction, "
-                "source, metadata"
-            )
-            .execute()
+        environment_records = fetch_weather_window(
+            supabase,
+            reference_time=current_time,
+            window_hours=ENVIRONMENT_FRESHNESS_THRESHOLD_HOURS + (PREDICTION_POINTS * STEP_HOURS),
         )
-        environment_records = environment_response.data or []
     else:
         # Per-request shared data reuse: use pre-fetched weather observations
         pass
 
-    # Check overall environmental coverage at spill origin
+    # Check overall environmental coverage and freshness at spill origin
     initial_env, overall_status, min_env_dist_km = get_nearest_environment(
         current_latitude,
         current_longitude,
         current_time,
         records=environment_records,
-        return_status=True
+        return_status=True,
+        disallow_synthetic=disallow_synthetic,
+        allow_future_observations=allow_future_observations,
     )
+    if overall_status == "normal" and not _has_usable_velocity_data(initial_env):
+        overall_status = "degraded_invalid_environment"
+        initial_env = None
 
-    coverage_details = {
-        "status": overall_status,
-        "threshold_km": ENVIRONMENT_COVERAGE_THRESHOLD_KM,
-        "nearest_station_distance_km": (
-            round(min_env_dist_km, 1) if min_env_dist_km is not None else None
-        ),
-        "reason": (
-            "Environmental data available within coverage threshold"
-            if overall_status == "normal"
-            else (
-                f"Nearest weather/ocean station is {round(min_env_dist_km, 1)} km away, "
-                f"exceeding the {ENVIRONMENT_COVERAGE_THRESHOLD_KM} km threshold"
-                if overall_status == "degraded_outside_environment_coverage"
-                else "No weather/ocean observations available in database"
-            )
-        )
-    }
+    initial_age_hours = None
+    if initial_env is not None:
+        env_time = parse_timestamp(initial_env.get("timestamp"))
+        if env_time is not None:
+            initial_age_hours = abs((env_time - current_time).total_seconds()) / 3600.0
+
+    coverage_details = _build_coverage_details(
+        status=overall_status,
+        min_distance_km=min_env_dist_km,
+        max_distance_km=ENVIRONMENT_COVERAGE_THRESHOLD_KM,
+        max_age_hours=ENVIRONMENT_FRESHNESS_THRESHOLD_HOURS,
+        age_hours=initial_age_hours,
+    )
 
     point_model_source = (
         MODEL_SOURCE if overall_status == "normal" else MODEL_SOURCE_DEGRADED
@@ -774,6 +903,8 @@ def generate_drift_for_spill(
             current_time,
             STEP_HOURS,
             environment_records=environment_records,
+            disallow_synthetic=disallow_synthetic,
+            allow_future_observations=allow_future_observations,
         )
 
         generated_points.append(
@@ -840,56 +971,49 @@ def get_drift(
         ...,
         description="The unique spill code",
         example="SP-001"
-    )
+    ),
+    mode: str | None = Query(
+        default=None,
+        description="Optional investigation mode: demo, historical, or live"
+    ),
+    reference_time: str | None = Query(
+        default=None,
+        description="Optional ISO-8601 UTC event reference timestamp"
+    ),
 ):
 
     # =====================================================
     # 1. FIND SPILL USING SPILL CODE
     # =====================================================
 
-    spill_response = (
-        supabase
-        .table("spills")
-        .select(
-            "id, spill_code, "
-            "centroid_latitude, "
-            "centroid_longitude"
-        )
-        .eq("spill_code", spill_id)
-        .limit(1)
-        .execute()
-    )
+    spill_id = validate_spill_code(spill_id)
+    spill = fetch_spill_by_code(supabase, spill_id)
 
-    if not spill_response.data:
+    if not spill:
 
         raise HTTPException(
             status_code=404,
             detail=f"Spill '{spill_id}' not found"
         )
 
-    spill = spill_response.data[0]
-
     spill_uuid = spill["id"]
 
     # =====================================================
-    # 2. GET ALL DRIFT POINTS
+    # 2. GET ALL DRIFT POINTS (PAGINATED)
     # =====================================================
 
-    drift_response = (
-        supabase
-        .table("spill_drift_points")
-        .select(
-            "sequence_no, latitude, "
-            "longitude, timestamp, "
-            "path_type"
+    points = fetch_all_paginated(
+        lambda: (
+            supabase
+            .table("spill_drift_points")
+            .select(
+                "id, sequence_no, latitude, "
+                "longitude, timestamp, "
+                "path_type"
+            )
+            .eq("spill_id", spill_uuid)
+            .order("sequence_no")
         )
-        .eq("spill_id", spill_uuid)
-        .order("sequence_no")
-        .execute()
-    )
-
-    points = (
-        drift_response.data or []
     )
 
     # =====================================================
@@ -972,36 +1096,71 @@ def get_drift(
     # 6. DETERMINE COVERAGE STATUS & RETURN RESPONSE
     # =====================================================
 
-    spill_time_raw = spill.get("estimated_origin_at") or spill.get("detected_at")
-    if spill_time_raw:
-        spill_time = datetime.fromisoformat(str(spill_time_raw).replace("Z", "+00:00"))
-    else:
-        spill_time = datetime.now(timezone.utc)
-    if spill_time.tzinfo is None:
-        spill_time = spill_time.replace(tzinfo=timezone.utc)
+    sat_row = fetch_satellite_image_by_id(supabase, spill.get("source_image_id"))
+    spill_for_ctx = dict(spill)
+    if (
+        not spill_for_ctx.get("detected_at")
+        and not spill_for_ctx.get("estimated_origin_at")
+        and not spill_for_ctx.get("reference_time")
+        and historical_path
+    ):
+        spill_for_ctx["detected_at"] = historical_path[0].timestamp.isoformat()
 
-    _, drift_status, min_env_dist = get_nearest_environment(
-        float(spill["centroid_latitude"]),
-        float(spill["centroid_longitude"]),
-        spill_time,
-        return_status=True
-    )
-
-    coverage_details = {
-        "status": drift_status,
-        "threshold_km": ENVIRONMENT_COVERAGE_THRESHOLD_KM,
-        "nearest_station_distance_km": round(min_env_dist, 1) if min_env_dist is not None else None,
-        "reason": (
-            "Environmental data available within coverage threshold"
-            if drift_status == "normal"
-            else (
-                f"Nearest weather/ocean station is {round(min_env_dist, 1)} km away, "
-                f"exceeding the {ENVIRONMENT_COVERAGE_THRESHOLD_KM} km threshold"
-                if drift_status == "degraded_outside_environment_coverage"
-                else "No weather/ocean observations available in database"
-            )
+    try:
+        ctx = reconstruct_investigation_context_from_spill(
+            spill_for_ctx,
+            satellite_image_row=sat_row,
+            mode_override=mode,
+            reference_time_override=reference_time,
         )
-    }
+    except ValueError as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+
+    spill_time = ctx.reference_time
+    ref_source = ctx.reference_time_source
+
+    if spill_time is None:
+        drift_status = "degraded_unknown_reference_time"
+        matched_env = None
+        min_env_dist = None
+        matched_age_hours = None
+    else:
+        env_records_override = None
+        if ctx.investigation_mode == InvestigationMode.DEMO and ctx.scenario_id:
+            scenario = get_demo_scenario_by_id(ctx.scenario_id, reference_time=spill_time)
+            env_records_override = scenario["environment_records"] if scenario is not None else []
+
+        disallow_synthetic = ctx.investigation_mode in (
+            InvestigationMode.LIVE,
+            InvestigationMode.HISTORICAL,
+        )
+        allow_future = ctx.investigation_mode != InvestigationMode.LIVE
+        matched_env, drift_status, min_env_dist = get_nearest_environment(
+            float(spill["centroid_latitude"]),
+            float(spill["centroid_longitude"]),
+            spill_time,
+            records=env_records_override,
+            return_status=True,
+            disallow_synthetic=disallow_synthetic,
+            allow_future_observations=allow_future,
+        )
+        if drift_status == "normal" and not _has_usable_velocity_data(matched_env):
+            drift_status = "degraded_invalid_environment"
+            matched_env = None
+
+        matched_age_hours = None
+        if matched_env is not None:
+            env_time = parse_timestamp(matched_env.get("timestamp"))
+            if env_time is not None:
+                matched_age_hours = abs((env_time - spill_time).total_seconds()) / 3600.0
+
+    coverage_details = _build_coverage_details(
+        status=drift_status,
+        min_distance_km=min_env_dist,
+        max_distance_km=ENVIRONMENT_COVERAGE_THRESHOLD_KM,
+        max_age_hours=ENVIRONMENT_FRESHNESS_THRESHOLD_HOURS,
+        age_hours=matched_age_hours,
+    )
 
     return DriftResponse(
         spill_id=spill["spill_code"],
@@ -1010,5 +1169,18 @@ def get_drift(
         predicted_path=predicted_path,
         status=drift_status,
         environmental_coverage=(drift_status == "normal"),
-        coverage_details=coverage_details
+        coverage_details=coverage_details,
+        investigation_mode=ctx.investigation_mode.value,
+        reference_time=spill_time.isoformat() if spill_time is not None else None,
+        reference_time_source=ref_source,
+        data_provenance={
+            "sar": ctx.metadata_source,
+            "ais": ctx.ais_data_source,
+            "environment": (
+                matched_env.get("source")
+                if matched_env is not None and matched_env.get("source")
+                else ctx.environment_data_source
+            ),
+        },
+        warnings=ctx.warnings,
     )

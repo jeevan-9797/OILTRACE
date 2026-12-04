@@ -2,9 +2,9 @@ import csv
 import re
 from pathlib import Path
 
-TAB_FILE = Path("DARTIS_2019.tab")
-IMAGE_DIR = Path("yolo_seg_dataset/images")
-OUTPUT_FILE = Path("image_geospatial_metadata.csv")
+TAB_FILE = Path("datasets/dartis_original/DARTIS_2019.tab")
+IMAGE_DIR = Path("datasets/dartis_original")
+OUTPUT_FILE = Path("Backend/data/image_geospatial_metadata.csv")
 
 # All images actually present in our project
 image_files = {

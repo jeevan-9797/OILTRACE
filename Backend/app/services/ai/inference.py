@@ -1,8 +1,11 @@
+import ctypes
 import gc
 import json
 import logging
 import os
 from pathlib import Path
+import sys
+import threading
 import time
 import cv2
 import numpy as np
@@ -11,9 +14,40 @@ from ultralytics import YOLO
 
 logger = logging.getLogger("oiltrace.ai")
 
+
+def _configure_linux_memory_controls() -> None:
+    """Apply bounded glibc malloc arena/mmap settings on Linux to limit 512 MiB container RSS."""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        if "MALLOC_ARENA_MAX" not in os.environ:
+            libc.mallopt(-8, 2)  # M_ARENA_MAX = 2
+        if "MALLOC_MMAP_THRESHOLD_" not in os.environ:
+            libc.mallopt(-3, 65536)  # M_MMAP_THRESHOLD = 64 KiB
+    except Exception:
+        pass
+
+
+def _trim_linux_heap() -> None:
+    """Return freed startup/warmup heap pages to the Linux kernel once after initialization."""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+_configure_linux_memory_controls()
+
 # Restrict PyTorch and BLAS/OpenMP thread allocation to prevent high memory usage on low-memory servers
 try:
     torch.set_num_threads(1)
+except Exception:
+    pass
+try:
+    torch.set_num_interop_threads(1)
 except Exception:
     pass
 
@@ -54,23 +88,26 @@ def _get_model_config():
 MODEL_NAME, MODEL_PATH = _get_model_config()
 
 _model = None
+_model_lock = threading.Lock()
 
 
 def get_model():
-    """Load the YOLO weights once and cache the instance."""
+    """Load the YOLO weights once in a thread-safe manner and cache the instance."""
     global _model, MODEL_PATH, MODEL_NAME
 
     if _model is None:
-        MODEL_NAME, MODEL_PATH = _get_model_config()
-        if not MODEL_PATH.exists():
-            logger.error("[DETECT] YOLO model weights not found at: %s", MODEL_PATH)
-            raise FileNotFoundError(
-                f"YOLO model not found: {MODEL_PATH}"
-            )
-        print(f"[DETECT] Checkpoint loaded: {MODEL_NAME} ({MODEL_PATH})")
-        logger.info("[DETECT] Loading YOLO model weights [%s] from %s on CPU...", MODEL_NAME, MODEL_PATH)
-        _model = YOLO(str(MODEL_PATH))
-        logger.info("[DETECT] YOLO model loaded successfully into memory.")
+        with _model_lock:
+            if _model is None:
+                MODEL_NAME, MODEL_PATH = _get_model_config()
+                if not MODEL_PATH.exists():
+                    logger.error("[DETECT] YOLO model weights not found at: %s", MODEL_PATH)
+                    raise FileNotFoundError(
+                        f"YOLO model not found: {MODEL_PATH}"
+                    )
+                print(f"[DETECT] Checkpoint loaded: {MODEL_NAME} ({MODEL_PATH})")
+                logger.info("[DETECT] Loading YOLO model weights [%s] from %s on CPU...", MODEL_NAME, MODEL_PATH)
+                _model = YOLO(str(MODEL_PATH))
+                logger.info("[DETECT] YOLO model loaded successfully into memory.")
 
     return _model
 
@@ -94,6 +131,7 @@ def warmup_model():
             )
         del dummy
         gc.collect()
+        _trim_linux_heap()
         logger.info("[STARTUP] YOLO model warm-up completed successfully.")
     except Exception as e:
         logger.warning("[STARTUP] YOLO model warm-up deferred: %s", e)
@@ -201,7 +239,6 @@ def run_inference(image_path, confidence=0.20):
     # Explicitly release references to PyTorch/Ultralytics result objects
     del results
     del result
-    gc.collect()
 
     return {
         "image_width": int(width),
